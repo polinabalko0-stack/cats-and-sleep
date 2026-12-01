@@ -1,0 +1,3328 @@
+﻿Калькулятор циклів сну — код програми (телефон і комп'ютер)
+
+ЗМІСТ
+
+1. Спільна частина (C++): розрахунок, екрани, графіка
+  cpp\core\sleep_logic.h — розрахунок часу сну та київський час
+  cpp\core\platform.h — що спільна частина вимагає від системи
+  cpp\core\app.h — опис головного класу
+  cpp\core\app.cpp — екрани, кнопки, вибір часу, анімації
+  cpp\core\renderer.h — опис малювання
+  cpp\core\renderer.cpp — малювання через OpenGL
+  cpp\core\shaders.h — шейдери: небо, туман, хмаринки, зорі
+  cpp\core\sky_data.h — розташування зірок і сузір'їв
+  cpp\core\gl_api.h — функції OpenGL
+
+2. Версія для телефона (Android)
+  cpp\android\main_android.cpp — запуск, дотики, текст
+  android\AndroidManifest.xml — назва, значок і налаштування
+  android\res\values\strings.xml — назва застосунку
+  android\res\mipmap-anydpi-v26\ic_launcher.xml — значок
+
+3. Версія для комп'ютера (Windows)
+  cpp\pc\main_pc.cpp — вікно, мишка та клавіатура
+  cpp\pc\resource.h — номери вбудованих файлів
+  cpp\pc\app.rc — шрифт і ліцензія всередині .exe
+  cpp\desktop\win_common.h — спільні частини для Windows: текст і OpenGL
+  cpp\desktop\main_win.cpp — переглядач телефонної версії на комп'ютері
+
+4. Перевірки та скрипти збирання
+  tests\test_logic.cpp — перевірки розрахунку
+  build_apk.ps1 — збирає APK для телефона
+  build_pc.ps1 — збирає програму для Windows
+  run_preview.ps1 — перевірки та переглядач
+
+
+====================================================================================================
+ФАЙЛ: cpp\core\sleep_logic.h  —  розрахунок часу сну та київський час
+====================================================================================================
+
+// Calculation rules reproduced from the original PC program.
+#pragma once
+
+#include <cstdint>
+#include <string>
+#include <vector>
+
+namespace sleep_logic {
+
+constexpr int kMinutesPerDay = 24 * 60;
+constexpr int kCycleMinutes = 90;
+constexpr int kFallAsleepMinutes = 15;
+constexpr int kResultCount = 7;
+
+struct TimeOfDay {
+    int hour = 0;
+    int minute = 0;
+};
+
+struct Result {
+    int cycles = 0;
+    TimeOfDay time;
+    bool optimal = false;  // 5 and 6 cycles glow gold
+};
+
+inline TimeOfDay fromMinutes(int64_t total) {
+    int64_t m = total % kMinutesPerDay;
+    if (m < 0) m += kMinutesPerDay;
+    return {static_cast<int>(m / 60), static_cast<int>(m % 60)};
+}
+
+// goingToBed == true:  "I go to bed at T"  -> when to wake up.
+// goingToBed == false: "I want to wake at T" -> when to go to bed.
+inline std::vector<Result> calculate(TimeOfDay t, bool goingToBed) {
+    std::vector<Result> out;
+    const int base = t.hour * 60 + t.minute;
+    for (int i = 1; i <= kResultCount; ++i) {
+        const int offset = kFallAsleepMinutes + i * kCycleMinutes;
+        out.push_back({i, fromMinutes(goingToBed ? base + offset : base - offset), i == 5 || i == 6});
+    }
+    return out;
+}
+
+// Days since 1970-01-01 for a calendar date (Gregorian).
+inline int64_t daysFromCivil(int64_t y, int m, int d) {
+    y -= m <= 2;
+    const int64_t era = (y >= 0 ? y : y - 399) / 400;
+    const int64_t yoe = y - era * 400;
+    const int64_t doy = (153 * (m + (m > 2 ? -3 : 9)) + 2) / 5 + d - 1;
+    const int64_t doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    return era * 146097 + doe - 719468;
+}
+
+inline int64_t yearFromDays(int64_t z) {
+    z += 719468;
+    const int64_t era = (z >= 0 ? z : z - 146096) / 146097;
+    const int64_t doe = z - era * 146097;
+    const int64_t yoe = (doe - doe / 1460 + doe / 36524 - doe / 146096) / 365;
+    const int64_t doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    const int64_t mp = (5 * doy + 2) / 153;
+    return yoe + era * 400 + (mp >= 10 ? 1 : 0);
+}
+
+// 01:00 UTC on the last Sunday of a 31-day month (EU daylight saving switch).
+inline int64_t dstSwitchUtc(int64_t year, int month) {
+    const int64_t last = daysFromCivil(year, month, 31);
+    const int weekday = static_cast<int>(((last + 4) % 7 + 7) % 7);  // 0 = Sunday
+    return (last - weekday) * 86400 + 3600;
+}
+
+// Kyiv time of day: UTC+3 in summer, UTC+2 in winter. Needs no time zone database.
+inline TimeOfDay kyivTime(int64_t unixSeconds) {
+    int64_t days = unixSeconds / 86400;
+    if (unixSeconds % 86400 < 0) --days;
+    const int64_t year = yearFromDays(days);
+    const bool summer = unixSeconds >= dstSwitchUtc(year, 3) && unixSeconds < dstSwitchUtc(year, 10);
+    const int64_t local = unixSeconds + (summer ? 3 : 2) * 3600;
+    int64_t seconds = local % 86400;
+    if (seconds < 0) seconds += 86400;
+    return fromMinutes(seconds / 60);
+}
+
+// Typed time entry, same behaviour as the keyboard input in the original.
+struct TimeEntry {
+    int field = 1;  // 1 = hours, 2 = minutes
+    std::string buffer;
+
+    void select(int newField) {
+        field = newField;
+        buffer.clear();
+    }
+
+    void typeDigit(TimeOfDay& t, int digit) {
+        buffer += static_cast<char>('0' + digit);
+        if (buffer.size() > 2) buffer.erase(0, buffer.size() - 2);
+        int value = 0;
+        for (char c : buffer) value = value * 10 + (c - '0');
+        const int limit = field == 1 ? 23 : 59;
+        if (value > limit) {
+            value = digit;
+            buffer.assign(1, static_cast<char>('0' + digit));
+        }
+        (field == 1 ? t.hour : t.minute) = value;
+        if (buffer.size() == 2) select(field == 1 ? 2 : field);
+    }
+
+    void backspace() {
+        if (!buffer.empty()) buffer.pop_back();
+    }
+
+    void step(TimeOfDay& t, int which, int delta) {
+        select(which);
+        if (which == 1) t.hour = (t.hour + delta + 24) % 24;
+        else t.minute = (t.minute + delta + 60) % 60;
+    }
+};
+
+}  // namespace sleep_logic
+
+
+====================================================================================================
+ФАЙЛ: cpp\core\platform.h  —  що спільна частина вимагає від системи
+====================================================================================================
+
+// What the portable core needs from the operating system.
+#pragma once
+
+#include <cstdint>
+#include <string>
+#include <vector>
+
+struct TextImage {
+    int width = 0;
+    int height = 0;
+    float advance = 0;           // width of the text without padding
+    std::vector<uint8_t> alpha;  // width * height coverage values
+};
+
+// Marck Script has small letters for its nominal size, so it is drawn enlarged.
+constexpr float kBundledFontScale = 1.25f;
+
+class Platform {
+public:
+    virtual ~Platform() = default;
+
+    // Width in pixels of one line of UTF-8 text.
+    virtual float measureText(const std::string& utf8, float px, bool bold) = 0;
+
+    // One line of text, centred both ways inside the returned image.
+    virtual TextImage rasterizeText(const std::string& utf8, float px, bool bold) = 0;
+
+    virtual int64_t unixTime() = 0;
+};
+
+
+====================================================================================================
+ФАЙЛ: cpp\core\app.h  —  опис головного класу
+====================================================================================================
+
+// Screens, input and animation. Portable: knows nothing about Android or Windows.
+#pragma once
+
+#include <array>
+#include <string>
+#include <vector>
+
+#include "platform.h"
+#include "renderer.h"
+#include "sleep_logic.h"
+
+enum class Page { Home, Sleep, Wake, Info };
+
+// Touch: the phone app. Mouse: the PC program, laid out and controlled like the original.
+enum class InputMode { Touch, Mouse };
+
+// Sizes that differ between the two, in design pixels of a 1280x760 screen.
+struct Style;
+
+class App {
+public:
+    explicit App(Platform& platform, InputMode mode = InputMode::Touch);
+
+    bool initGraphics();  // call whenever a GL context has been created
+    void destroyGraphics();
+    void contextLost();
+    const std::string& error() const { return renderer_.error(); }
+
+    void resize(int width, int height);
+    void update(float dt);
+    void draw();
+
+    void pointerDown(float x, float y);
+    void pointerMove(float x, float y);  // in Mouse mode also called with no button held
+    void pointerUp(float x, float y);
+    void pointerCancel();
+    void pointerLeave();           // Mouse mode: the cursor left the window
+    bool overClickable() const;    // Mouse mode: show the hand cursor
+    void wheel(float notches);     // positive = away from the user
+    // Keyboard control of the time window, as in the PC version.
+    void typeDigit(int digit);
+    void eraseDigit();
+    void stepField(int delta);
+    void switchField();
+    void closeEditor() { editing_ = false; }
+    // Returns false when the system should handle "back" (leave the app).
+    bool back();
+
+    Page page() const { return page_; }
+    bool editing() const { return editing_; }
+    sleep_logic::TimeOfDay time(Page page) const { return times_[page == Page::Wake ? 1 : 0]; }
+
+private:
+    enum Widget {
+        kNone = -1,
+        kGoSleep,
+        kGoWake,
+        kGoInfo,
+        kBack,
+        kHourBox,
+        kMinuteBox,
+        // editor window
+        kEditorHour,
+        kEditorMinute,
+        kHourUp,
+        kHourDown,
+        kMinuteUp,
+        kMinuteDown,
+        kLive,
+        kEditorBody,
+        kWidgetCount
+    };
+
+    struct Point {
+        float homeX, homeY;  // fraction of the screen
+        float dx = 0, dy = 0;
+        float radius, phase;
+    };
+
+    struct Rect {
+        float x, y, w, h;  // design coordinates, centre and size
+        bool contains(float px, float py) const;
+    };
+
+    // Where a cloud sits, in design pixels.
+    enum class Slot { Back, HomeSleep, HomeWake, HomeInfo, Title, Subtitle, Result, InfoPage };
+    struct Spot {
+        float x, y, halfW, halfH, seed;
+    };
+    Spot spot(Slot slot, int index = 0) const;
+    CloudShape cloud(const Spot& at, int widget = kNone) const;
+    Rect infoArea() const;  // centre and size of the scrolling text
+
+    float sx(float designX) const { return offsetX_ + designX * scale_; }
+    float sy(float designY) const { return offsetY_ + designY * scale_; }
+    bool mouse() const { return mode_ == InputMode::Mouse; }
+    std::vector<CloudShape> pageClouds() const;
+
+    int timeIndex() const { return page_ == Page::Wake ? 1 : 0; }
+    bool onTimePage() const { return page_ == Page::Sleep || page_ == Page::Wake; }
+    void titleLayout(float& textCentre, Rect& hour, Rect& minute) const;
+    float editorCentre() const;
+    int hitTest(float designX, float designY) const;
+    int hitScreen(float x, float y) const { return hitTest((x - offsetX_) / scale_, (y - offsetY_) / scale_); }
+    Rect editorRect(int widget) const;
+
+    void activate(int widget);
+    void step(int widget);
+    void goTo(Page page);
+    void openEditor(int field);
+    void layoutInfo();
+
+    void drawStarsAndLines();
+    void drawHome();
+    void drawBackButton();
+    void drawTimePage();
+    void drawTimeBox(const Rect& r, int value, bool active, float textSize);
+    void drawEditor();
+    void drawInfo();
+    void label(const std::string& text, float x, float y, float size, unsigned color = 0x3D4CA3FF,
+               bool bold = false);
+
+    Platform& platform_;
+    InputMode mode_;
+    const Style& style_;
+    Renderer renderer_;
+
+    int width_ = 1280, height_ = 760;
+    float scale_ = 1, offsetX_ = 0, offsetY_ = 0;
+    float time_ = 0;
+
+    Page page_ = Page::Home;
+    Page nextPage_ = Page::Home;
+    float transition_ = -1;  // 0..1 while the fog veil is running
+
+    std::array<sleep_logic::TimeOfDay, 2> times_{{{0, 0}, {7, 30}}};
+    std::array<bool, 2> live_{{true, false}};
+    bool editing_ = false;
+    sleep_logic::TimeEntry entry_;
+
+    bool pressed_ = false;
+    bool inside_ = false;            // Mouse mode: the cursor is over the window
+    float touchX_ = 0, touchY_ = 0;  // screen pixels
+    float downX_ = 0, downY_ = 0;
+    int downWidget_ = kNone;
+    bool dragged_ = false;
+    float repeatTimer_ = 0;
+
+    float fogX_ = -1000, fogY_ = -1000, fogClear_ = 0;
+    std::array<float, kWidgetCount> highlight_{};
+
+    std::vector<Point> points_;
+    std::vector<std::pair<int, int>> links_;
+
+    std::vector<std::string> infoLines_;
+    float infoScroll_ = 0, infoScrollMax_ = 0;
+    bool infoDirty_ = true;
+};
+
+
+====================================================================================================
+ФАЙЛ: cpp\core\app.cpp  —  екрани, кнопки, вибір часу, анімації
+====================================================================================================
+
+#include "app.h"
+
+#include <algorithm>
+#include <cmath>
+#include <cstdio>
+
+#include "sky_data.h"
+
+struct Style {
+    float homeSize, infoButtonSize, backSize;
+    float titleSize, subtitleSize, resultSize;
+    float box, boxGap, boxSpacing, boxRadius, boxText;
+    float editorText, arrowSize, colonSize, liveSize, buttonRadius, buttonPadding;
+    float infoTitle, infoSize, infoLine;
+    float fogScale;
+};
+
+namespace {
+
+// Phone: larger controls and text, and a fog opening the size of a fingertip.
+constexpr Style kTouchStyle = {50, 36, 21,                     // home, info button, back
+                               36, 31, 42,                     // title, subtitle, results
+                               68, 28, 10, 8, 32,              // time boxes
+                               36, 24, 38, 23, 12, 24,         // editor
+                               44, 27, 38,                     // info page
+                               2.2f};
+// PC: the measurements of the original window (digits a little larger, the new font draws them small).
+constexpr Style kMouseStyle = {42, 28, 18,             //
+                               33, 27, 36,             //
+                               54, 33, 7, 6, 31,       //
+                               28, 13, 30, 18, 7, 22,  //
+                               36, 20, 27,             //
+                               1.0f};
+
+constexpr float kDesignW = 1280.0f;
+constexpr float kDesignH = 760.0f;
+constexpr float kTransitionSeconds = 1.1f;
+constexpr float kRepeatDelay = 0.45f;
+constexpr float kRepeatInterval = 0.09f;
+
+constexpr unsigned kInk = 0x3D4CA3FF;        // text colour
+constexpr unsigned kInkStrong = 0x2B3A92FF;  // optimal results
+constexpr unsigned kAccent = 0x6272D1FF;     // active border
+constexpr unsigned kBoxFill = 0xEEF6FAF2;
+
+// Phone editor window: a cloud under the time boxes that leaves the result times visible.
+constexpr float kEditorX = 690, kEditorY = 262, kEditorHalfW = 375, kEditorHalfH = 132;
+
+const char* const kInfoText[] = {
+    "Як це працює?",
+    "",
+    "Наш сон ділиться на цикли приблизно по 90 хвилин: спочатку ми занурюємося в глибокий сон для "
+    "відновлення, а потім переходимо в легку фазу. Найгірше, що може статися зранку — це будильник посеред "
+    "глибокого сну. Саме через це буває, що проспав 8 годин, а почуваєшся повністю розбитим.",
+    "",
+    "Калькулятор підбирає час так, щоб ти прокинувся на межі циклів — у легкій фазі. (У розрахунок вже "
+    "закладено ~15 хвилин на те, щоб спокійно заснути).",
+    "",
+    "Що це дає?",
+    "",
+    "• Легкий підйом: ти встаєш зі свіжою головою, а не з бажанням перевести будильник ще на 10 хвилин.",
+    "",
+    "• Більше енергії за менший час: 6 або 7,5 годин по циклах часто дають більше бадьорості, ніж 8 годин "
+    "«як вийде».",
+    "",
+    "• Зручний графік: легко підлаштувати сон під дедлайни чи ранні пари без шкоди для самопочуття.",
+};
+
+std::string twoDigits(int value) {
+    char buffer[16];
+    std::snprintf(buffer, sizeof(buffer), "%02d", value);
+    return buffer;
+}
+
+// Frame-rate independent smoothing.
+float approach(float current, float target, float rate, float dt) {
+    return current + (target - current) * (1.0f - std::exp(-rate * dt));
+}
+
+}  // namespace
+
+bool App::Rect::contains(float px, float py) const {
+    return std::fabs(px - x) <= w * 0.5f && std::fabs(py - y) <= h * 0.5f;
+}
+
+App::App(Platform& platform, InputMode mode)
+    : platform_(platform), mode_(mode), style_(mode == InputMode::Mouse ? kMouseStyle : kTouchStyle) {
+    int n = 0;
+    for (const auto& shape : sky_data::constellations()) {
+        for (size_t i = 0; i < shape.size(); ++i, ++n) {
+            if (i > 0) links_.emplace_back(static_cast<int>(points_.size()) - 1, static_cast<int>(points_.size()));
+            Point p{shape[i].x / kDesignW, shape[i].y / kDesignH};
+            p.radius = 2.0f + (n % 3) * 0.35f;
+            p.phase = n * 1.7f;
+            points_.push_back(p);
+        }
+    }
+    for (const auto& s : sky_data::loneStars()) {
+        Point p{s.x / kDesignW, s.y / kDesignH};
+        p.radius = 0.9f + ((n * 7) % 10) * 0.17f;
+        p.phase = n * 2.3f;
+        points_.push_back(p);
+        ++n;
+    }
+    times_[0] = sleep_logic::kyivTime(platform_.unixTime());
+}
+
+bool App::initGraphics() {
+    infoDirty_ = true;
+    return renderer_.init(&platform_);
+}
+
+void App::destroyGraphics() { renderer_.destroy(); }
+
+void App::contextLost() { renderer_.contextLost(); }
+
+void App::resize(int width, int height) {
+    if (width == width_ && height == height_ && !infoDirty_) return;
+    width_ = std::max(width, 1);
+    height_ = std::max(height, 1);
+    scale_ = std::min(width_ / kDesignW, height_ / kDesignH);
+    if (mouse()) {
+        // Like the original: the layout follows the window, and text only shrinks in a small one.
+        scale_ = std::clamp(scale_, 0.78f, 1.0f);
+        offsetX_ = offsetY_ = 0;
+    } else {
+        offsetX_ = (width_ - kDesignW * scale_) * 0.5f;
+        offsetY_ = (height_ - kDesignH * scale_) * 0.5f;
+    }
+    layoutInfo();
+}
+
+void App::layoutInfo() {
+    infoLines_.clear();
+    const float maxWidth = infoArea().w * scale_;
+    const float px = std::round(style_.infoSize * scale_);
+    for (const char* paragraph : kInfoText) {
+        const std::string text = paragraph;
+        std::string line;
+        size_t start = 0;
+        while (start < text.size()) {
+            size_t end = text.find(' ', start);
+            if (end == std::string::npos) end = text.size();
+            const std::string word = text.substr(start, end - start);
+            const std::string candidate = line.empty() ? word : line + " " + word;
+            if (!line.empty() && platform_.measureText(candidate, px, false) > maxWidth) {
+                infoLines_.push_back(line);
+                line = word;
+            } else {
+                line = candidate;
+            }
+            start = end + 1;
+        }
+        infoLines_.push_back(line);
+    }
+    infoScrollMax_ = std::max(0.0f, infoLines_.size() * style_.infoLine - infoArea().h);
+    infoScroll_ = std::min(infoScroll_, infoScrollMax_);
+    infoDirty_ = false;
+}
+
+void App::update(float dt) {
+    time_ += dt;
+
+    const sleep_logic::TimeOfDay now = sleep_logic::kyivTime(platform_.unixTime());
+    for (int i = 0; i < 2; ++i) {
+        if (live_[i]) times_[i] = now;
+    }
+
+    if (transition_ >= 0) {
+        const float before = transition_;
+        transition_ += dt / kTransitionSeconds;
+        if (before < 0.5f && transition_ >= 0.5f) {
+            page_ = nextPage_;
+            editing_ = false;
+            infoScroll_ = 0;
+        }
+        if (transition_ >= 1.0f) transition_ = -1;
+    }
+
+    if (!mouse() && pressed_ && downWidget_ >= kHourUp && downWidget_ <= kMinuteDown) {
+        float dx = (touchX_ - offsetX_) / scale_, dy = (touchY_ - offsetY_) / scale_;
+        if (editing_ && editorRect(downWidget_).contains(dx, dy)) {
+            repeatTimer_ -= dt;
+            if (repeatTimer_ <= 0) {
+                step(downWidget_);
+                repeatTimer_ = kRepeatInterval;
+            }
+        }
+    }
+
+    // The mouse cursor, or the finger on a phone, parts the fog and attracts the stars.
+    const bool active = mouse() ? inside_ : pressed_;
+    fogClear_ = approach(fogClear_, active ? 1.0f : 0.0f, active ? 4.0f : 1.8f, dt);
+    if (active) {
+        fogX_ = approach(fogX_, touchX_, 14.0f, dt);
+        fogY_ = approach(fogY_, touchY_, 14.0f, dt);
+    }
+    const float reach = 330.0f * scale_;
+    for (auto& p : points_) {
+        float targetX = 0, targetY = 0;
+        if (active) {
+            const float vx = touchX_ - p.homeX * width_, vy = touchY_ - p.homeY * height_;
+            const float distance = std::sqrt(vx * vx + vy * vy);
+            if (distance < reach) {
+                const float pull = 0.65f * (1.0f - distance / reach);
+                targetX = vx * pull;
+                targetY = vy * pull;
+            }
+        }
+        const float rate = active ? 1.3f : 0.9f;
+        p.dx = approach(p.dx, targetX, rate, dt);
+        p.dy = approach(p.dy, targetY, rate, dt);
+    }
+
+    const int hovered = mouse() && inside_ && transition_ < 0 ? hitScreen(touchX_, touchY_) : kNone;
+    for (int i = 0; i < kWidgetCount; ++i) {
+        const bool on = mouse() ? hovered == i : pressed_ && downWidget_ == i && !dragged_;
+        highlight_[i] = approach(highlight_[i], on ? 1.0f : 0.0f, 12.0f, dt);
+    }
+}
+// ---------------------------------------------------------------- layout
+
+App::Spot App::spot(Slot slot, int index) const {
+    const bool top = index < 4;
+    if (!mouse()) {
+        switch (slot) {
+            case Slot::Back: return {112, 62, 82, 34, 8.4f};
+            case Slot::HomeSleep: return {615, 220, 340, 92, 1.3f};
+            case Slot::HomeWake: return {640, 425, 372, 94, 4.1f};
+            case Slot::HomeInfo: return {578, 608, 150, 56, 7.2f};
+            case Slot::Title: return {640, 112, 430, 74, 3.4f};
+            case Slot::Subtitle: return {640, 240, 280, 56, 5.8f};
+            case Slot::InfoPage: return {640, 405, 505, 335, 2.6f};
+            case Slot::Result:
+                return {top ? 240 + index * 267.0f : 340 + (index - 4) * 300.0f, top ? 411.0f : 585.0f,
+                        top ? 125.0f : 135.0f, top ? 74.0f : 77.0f, 0.9f + index * 1.37f};
+        }
+    }
+    // The formulas of the original program, in window pixels.
+    const float w = static_cast<float>(width_), h = static_cast<float>(height_);
+    auto place = [&](float x, float y, float width, float height, float seed) {
+        return Spot{x / scale_, y / scale_, width * 0.5f / scale_, height * 0.5f / scale_, seed};
+    };
+    switch (slot) {
+        case Slot::Back:
+            return place(std::clamp(w * 0.085f, 82.0f, 125.0f), std::clamp(h * 0.08f, 44.0f, 64.0f), 136, 54, 8.4f);
+        case Slot::HomeSleep: return place(w * 0.48f, h * 0.29f, std::min(w * 0.56f, 640.0f), h * 0.21f, 1.2f);
+        case Slot::HomeWake: return place(w * 0.5f, h * 0.56f, std::min(w * 0.62f, 700.0f), h * 0.21f, 2.7f);
+        case Slot::HomeInfo: return place(w * 0.45f, h * 0.8f, std::min(w * 0.26f, 290.0f), h * 0.13f, 4.1f);
+        case Slot::Title: return place(w * 0.5f, h * 0.145f, std::min(w * 0.62f, 720.0f), h * 0.165f, 1.5f);
+        case Slot::Subtitle: return place(w * 0.5f, h * 0.315f, std::min(w * 0.46f, 520.0f), h * 0.135f, 3.3f);
+        case Slot::InfoPage: return place(w * 0.53f, h * 0.52f, std::min(w * 0.76f, 940.0f), h * 0.84f, 7.7f);
+        case Slot::Result: break;
+    }
+    const float spacing = std::min(w * 0.232f, 268.0f);
+    const float width = std::min(w * 0.205f, 235.0f), height = std::min(h * 0.17f, 130.0f);
+    if (top) return place(w * 0.5f + (index - 1.5f) * spacing, h * 0.54f, width, height, index * 1.3f + 5.1f);
+    const int n = index - 4;
+    return place(w * 0.5f + (n - 1) * spacing * 1.12f, h * 0.77f, width * 1.06f, height * 1.04f, n * 1.7f + 10.4f);
+}
+
+App::Rect App::infoArea() const {
+    if (!mouse()) return {640, 422.5f, 620, 405};
+    const Spot page = spot(Slot::InfoPage);
+    const float width = page.halfW * 2, height = page.halfH * 2;
+    return {page.x + width * 0.002f, page.y + height * 0.066f, width * 0.70f, height * 0.632f};
+}
+
+// ---------------------------------------------------------------- input
+float App::editorCentre() const {
+    float textCentre;
+    Rect hour, minute;
+    titleLayout(textCentre, hour, minute);
+    return (hour.x + minute.x) * 0.5f;
+}
+
+App::Rect App::editorRect(int widget) const {
+    if (mouse()) {  // a small window right under the time boxes, as in the original
+        const float x = editorCentre(), y = spot(Slot::Title).y;
+        switch (widget) {
+            case kEditorHour: return {x - 54, y + 117, 54, 43};
+            case kEditorMinute: return {x + 54, y + 117, 54, 43};
+            case kHourUp: return {x - 54, y + 76, 48, 26};
+            case kHourDown: return {x - 54, y + 158, 48, 26};
+            case kMinuteUp: return {x + 54, y + 76, 48, 26};
+            case kMinuteDown: return {x + 54, y + 158, 48, 26};
+            case kLive: return {x, y + 197, 192, 31};
+            case kEditorBody: return {x, y + 136, 240, 172};
+            default: return {0, 0, 0, 0};
+        }
+    }    switch (widget) {
+        case kEditorHour: return {470, 262, 96, 62};
+        case kEditorMinute: return {600, 262, 96, 62};
+        case kHourUp: return {470, 200, 96, 52};
+        case kHourDown: return {470, 324, 96, 52};
+        case kMinuteUp: return {600, 200, 96, 52};
+        case kMinuteDown: return {600, 324, 96, 52};
+        case kLive: return {820, 262, 290, 62};
+        case kEditorBody: return {kEditorX, kEditorY, 620, 210};
+        default: return {0, 0, 0, 0};
+    }
+}
+
+void App::titleLayout(float& textCentre, Rect& hour, Rect& minute) const {
+    const char* title = page_ == Page::Wake ? "Хочу прокинутись о" : "Хочу лягти о";
+    const float textWidth = platform_.measureText(title, std::round(style_.titleSize * scale_), false) / scale_;
+    const float box = style_.box, gap = style_.boxGap, spacing = style_.boxSpacing;
+    const float middle = mouse() ? spot(Slot::Title).x + 8 : 640.0f;
+    const float left = middle - (textWidth + gap + box * 2 + spacing) * 0.5f;
+    const float y = spot(Slot::Title).y;
+    textCentre = left + textWidth * 0.5f;
+    hour = {left + textWidth + gap + box * 0.5f, y, box, box};
+    minute = {hour.x + box + spacing, y, box, box};
+}
+
+int App::hitTest(float x, float y) const {
+    const Spot back = spot(Slot::Back);
+    const Rect backArea = mouse() ? Rect{back.x, back.y, back.halfW * 2.2f, back.halfH * 2.4f}
+                                  : Rect{112, 64, 200, 100};
+    if (editing_) {
+        for (int w = kEditorHour; w < kWidgetCount; ++w) {
+            if (w != kEditorBody && editorRect(w).contains(x, y)) return w;
+        }
+        // On the PC "back" works straight away; on a phone the first tap only closes the window.
+        if (mouse() && backArea.contains(x, y)) return kBack;
+        return editorRect(kEditorBody).contains(x, y) ? kEditorBody : kNone;
+    }
+    if (page_ == Page::Home && mouse()) {
+        const std::pair<Slot, int> buttons[] = {
+            {Slot::HomeSleep, kGoSleep}, {Slot::HomeWake, kGoWake}, {Slot::HomeInfo, kGoInfo}};
+        for (const auto& button : buttons) {
+            const Spot s = spot(button.first);
+            if (Rect{s.x, s.y, s.halfW * 1.8f, s.halfH * 1.7f}.contains(x, y)) return button.second;
+        }
+        return kNone;
+    }
+    if (page_ == Page::Home) {
+        if (Rect{615, 220, 600, 150}.contains(x, y)) return kGoSleep;
+        if (Rect{640, 425, 660, 150}.contains(x, y)) return kGoWake;
+        if (Rect{578, 608, 270, 110}.contains(x, y)) return kGoInfo;
+        return kNone;
+    }
+    if (backArea.contains(x, y)) return kBack;
+    if (onTimePage()) {
+        float textCentre;
+        Rect hour, minute;
+        titleLayout(textCentre, hour, minute);
+        if (!mouse()) {  // slightly larger than drawn so the boxes are easy to tap
+            hour.h += 24;
+            minute.h += 24;
+        }
+        if (hour.contains(x, y)) return kHourBox;
+        if (minute.contains(x, y)) return kMinuteBox;
+    }
+    return kNone;
+}
+
+void App::pointerDown(float x, float y) {
+    // Start the fog parting where the finger lands instead of sliding in from the last place.
+    if (fogClear_ < 0.05f) {
+        fogX_ = x;
+        fogY_ = y;
+    }
+    pressed_ = true;
+    inside_ = true;
+    dragged_ = false;
+    touchX_ = downX_ = x;
+    touchY_ = downY_ = y;
+    downWidget_ = transition_ >= 0 ? kNone : hitScreen(x, y);
+    if (downWidget_ >= kHourUp && downWidget_ <= kMinuteDown) {
+        step(downWidget_);
+        repeatTimer_ = kRepeatDelay;
+    }
+}
+
+void App::pointerMove(float x, float y) {
+    if (!mouse() && !pressed_) return;
+    if (mouse() && !inside_ && fogClear_ < 0.05f) {
+        fogX_ = x;
+        fogY_ = y;
+    }
+    inside_ = true;
+    const float previousY = touchY_;
+    touchX_ = x;
+    touchY_ = y;
+    if (!pressed_) return;
+    if (std::hypot(x - downX_, y - downY_) > 24 * scale_) dragged_ = true;
+    if (!mouse() && page_ == Page::Info && transition_ < 0) {
+        infoScroll_ = std::clamp(infoScroll_ - (y - previousY) / scale_, 0.0f, infoScrollMax_);
+    }
+}
+
+void App::pointerLeave() { inside_ = false; }
+
+bool App::overClickable() const {
+    if (!inside_ || transition_ >= 0) return false;
+    const int widget = hitScreen(touchX_, touchY_);
+    return widget != kNone && widget != kEditorBody;
+}
+
+void App::wheel(float notches) {
+    if (transition_ >= 0 || notches == 0) return;
+    if (page_ == Page::Info) {
+        // One line per wheel notch, as in the original.
+        infoScroll_ = std::clamp(infoScroll_ - notches * style_.infoLine, 0.0f, infoScrollMax_);
+    } else {
+        stepField(notches > 0 ? 1 : -1);
+    }
+}
+
+void App::stepField(int delta) {
+    if (!editing_) return;
+    live_[timeIndex()] = false;
+    entry_.step(times_[timeIndex()], entry_.field, delta);
+}
+
+void App::switchField() {
+    if (editing_) entry_.select(entry_.field == 1 ? 2 : 1);
+}
+void App::pointerUp(float x, float y) {
+    if (!pressed_) return;
+    pressed_ = false;
+    const int widget = downWidget_;
+    downWidget_ = kNone;
+    if (transition_ >= 0) return;
+    if (hitScreen(x, y) != widget) return;
+    if (widget == kNone) {
+        // A tap outside the editor window closes it.
+        if (editing_ && (mouse() || !dragged_)) editing_ = false;
+        return;
+    }
+    activate(widget);
+}
+
+void App::pointerCancel() {
+    pressed_ = false;
+    downWidget_ = kNone;
+}
+
+bool App::back() {
+    if (transition_ >= 0) return true;
+    if (editing_) {
+        editing_ = false;
+        return true;
+    }
+    if (page_ != Page::Home) {
+        goTo(Page::Home);
+        return true;
+    }
+    return false;
+}
+
+void App::goTo(Page page) {
+    if (transition_ >= 0) return;
+    nextPage_ = page;
+    transition_ = 0;
+}
+
+void App::openEditor(int field) {
+    editing_ = true;
+    entry_.select(field);
+}
+
+void App::step(int widget) {
+    const int i = timeIndex();
+    live_[i] = false;
+    const int field = (widget == kHourUp || widget == kHourDown) ? 1 : 2;
+    const int delta = (widget == kHourUp || widget == kMinuteUp) ? 1 : -1;
+    entry_.step(times_[i], field, delta);
+}
+
+void App::activate(int widget) {
+    const int i = timeIndex();
+    switch (widget) {
+        case kGoSleep: goTo(Page::Sleep); break;
+        case kGoWake: goTo(Page::Wake); break;
+        case kGoInfo: goTo(Page::Info); break;
+        case kBack: goTo(Page::Home); break;
+        case kHourBox: openEditor(1); break;
+        case kMinuteBox: openEditor(2); break;
+        case kEditorHour: entry_.select(1); break;
+        case kEditorMinute: entry_.select(2); break;
+        case kLive:
+            live_[i] = !live_[i];
+            entry_.buffer.clear();
+            if (live_[i]) times_[i] = sleep_logic::kyivTime(platform_.unixTime());
+            break;
+        default: break;
+    }
+}
+
+void App::typeDigit(int digit) {
+    if (!editing_ || digit < 0 || digit > 9) return;
+    live_[timeIndex()] = false;
+    entry_.typeDigit(times_[timeIndex()], digit);
+}
+
+void App::eraseDigit() {
+    if (editing_) entry_.backspace();
+}
+
+// ---------------------------------------------------------------- drawing
+
+CloudShape App::cloud(const Spot& at, int widget) const {
+    CloudShape c{sx(at.x), sy(at.y), at.halfW * scale_, at.halfH * scale_};
+    c.seed = at.seed;
+    if (widget != kNone) c.hover = highlight_[widget];
+    return c;
+}
+
+std::vector<CloudShape> App::pageClouds() const {
+    std::vector<CloudShape> list;
+    if (page_ == Page::Home) {
+        list.push_back(cloud(spot(Slot::HomeSleep), kGoSleep));
+        list.push_back(cloud(spot(Slot::HomeWake), kGoWake));
+        list.push_back(cloud(spot(Slot::HomeInfo), kGoInfo));
+        return list;
+    }
+    list.push_back(cloud(spot(Slot::Back), kBack));
+    if (page_ == Page::Info) {
+        CloudShape big = cloud(spot(Slot::InfoPage));
+        big.large = true;
+        list.push_back(big);
+        return list;
+    }
+    list.push_back(cloud(spot(Slot::Title)));
+    list.push_back(cloud(spot(Slot::Subtitle)));
+    const auto results = sleep_logic::calculate(times_[timeIndex()], page_ == Page::Sleep);
+    for (size_t n = 0; n < results.size(); ++n) {
+        CloudShape c = cloud(spot(Slot::Result, static_cast<int>(n)));
+        c.optimal = results[n].optimal;
+        list.push_back(c);
+    }
+    return list;
+}
+void App::label(const std::string& text, float x, float y, float size, unsigned color, bool bold) {
+    renderer_.drawText(text, sx(x), sy(y), size * scale_, rgba(color), bold);
+}
+
+void App::drawStarsAndLines() {
+    std::vector<Star> stars;
+    std::vector<std::pair<float, float>> positions;
+    stars.reserve(points_.size());
+    positions.reserve(points_.size());
+    for (const auto& p : points_) {
+        const float x = p.homeX * width_ + p.dx, y = p.homeY * height_ + p.dy;
+        const float twinkle = 0.78f + 0.22f * std::sin(time_ * 1.4f + p.phase);
+        positions.emplace_back(x, y);
+        stars.push_back({x, y, p.radius * scale_, twinkle});
+    }
+    std::vector<Segment> lines;
+    lines.reserve(links_.size());
+    for (const auto& l : links_) {
+        lines.push_back({positions[l.first].first, positions[l.first].second, positions[l.second].first,
+                         positions[l.second].second});
+    }
+    renderer_.drawLines(lines, std::max(1.0f, 1.2f * scale_));
+    renderer_.drawStars(stars);
+}
+
+void App::draw() {
+    renderer_.beginFrame(width_, height_);
+    renderer_.drawSky(time_, fogX_, fogY_, fogClear_, mouse() ? 1.0f : style_.fogScale * scale_);
+
+    std::vector<CloudShape> clouds = pageClouds();
+    // The original draws fog and sparkles in fixed screen pixels.
+    for (const auto& c : clouds) renderer_.drawCloud(c, time_, mouse() ? 1.0f : scale_);
+    renderer_.setOccluders(clouds);
+    drawStarsAndLines();
+
+    if (page_ == Page::Home) {
+        drawHome();
+    } else {
+        drawBackButton();
+        if (page_ == Page::Info) drawInfo();
+        else drawTimePage();
+    }
+    if (editing_) drawEditor();
+
+    if (transition_ >= 0) renderer_.drawVeil(time_, std::sin(3.14159265f * std::min(transition_, 1.0f)));
+}
+
+void App::drawHome() {
+    const Spot sleep = spot(Slot::HomeSleep), wake = spot(Slot::HomeWake), info = spot(Slot::HomeInfo);
+    label("Хочу лягти", sleep.x, sleep.y, style_.homeSize);
+    label("Хочу прокинутись", wake.x, wake.y, style_.homeSize);
+    label("Інфо", info.x, info.y, style_.infoButtonSize);
+}
+
+void App::drawBackButton() {
+    const Spot back = spot(Slot::Back);
+    label("← Назад", back.x, back.y, style_.backSize);
+}
+
+void App::drawTimeBox(const Rect& r, int value, bool active, float textSize) {
+    renderer_.drawBox(sx(r.x - r.w * 0.5f), sy(r.y - r.h * 0.5f), r.w * scale_, r.h * scale_, style_.boxRadius * scale_,
+                      rgba(active ? 0xFFFFFFFF : kBoxFill), rgba(active ? kAccent : kInk),
+                      std::max(1.0f, (active ? 3.5f : 2.2f) * scale_));
+    label(twoDigits(value), r.x, r.y, textSize, kInk, true);
+}
+
+void App::drawTimePage() {
+    const int i = timeIndex();
+    float textCentre;
+    Rect hour, minute;
+    titleLayout(textCentre, hour, minute);
+    label(page_ == Page::Wake ? "Хочу прокинутись о" : "Хочу лягти о", textCentre, hour.y, style_.titleSize);
+    drawTimeBox(hour, times_[i].hour, editing_ && entry_.field == 1, style_.boxText);
+    drawTimeBox(minute, times_[i].minute, editing_ && entry_.field == 2, style_.boxText);
+    // On the phone it is hidden under the editor window so it does not show through its soft edge.
+    if (!editing_ || mouse()) {
+        const Spot sub = spot(Slot::Subtitle);
+        label(page_ == Page::Wake ? "Треба лягати" : "Можна прокинутись о", sub.x, sub.y, style_.subtitleSize);
+    }
+
+    const auto results = sleep_logic::calculate(times_[i], page_ == Page::Sleep);
+    for (size_t n = 0; n < results.size(); ++n) {
+        const Spot at = spot(Slot::Result, static_cast<int>(n));
+        const std::string text = twoDigits(results[n].time.hour) + ":" + twoDigits(results[n].time.minute);
+        label(text, at.x, at.y, style_.resultSize, results[n].optimal ? kInkStrong : kInk, results[n].optimal);
+    }
+}
+
+void App::drawEditor() {
+    const int i = timeIndex();
+    const float centre = mouse() ? editorCentre() : kEditorX;
+    const float titleY = spot(Slot::Title).y;
+    CloudShape window = mouse() ? cloud(Spot{centre, titleY + 135, 165, 100, 19.2f})
+                                : cloud(Spot{kEditorX, kEditorY, kEditorHalfW, kEditorHalfH, 6.1f});
+    window.large = !mouse();
+    renderer_.drawCloud(window, time_, mouse() ? 1.0f : scale_);
+    auto button = [&](int widget, const std::string& text, float size, unsigned fill) {
+        const Rect r = editorRect(widget);
+        const bool down = highlight_[widget] > 0.4f;
+        renderer_.drawBox(sx(r.x - r.w * 0.5f), sy(r.y - r.h * 0.5f), r.w * scale_, r.h * scale_, style_.buttonRadius * scale_,
+                          rgba(down ? 0xC2DCF0FF : fill), rgba(kInk), std::max(1.0f, 1.8f * scale_));
+        // Shrink long captions so they stay inside the button with any font.
+        const float textWidth = platform_.measureText(text, std::round(size * scale_), false) / scale_;
+        const float room = r.w - style_.buttonPadding;
+        label(text, r.x, r.y, textWidth > room ? size * room / textWidth : size);
+    };
+
+    drawTimeBox(editorRect(kEditorHour), times_[i].hour, entry_.field == 1, style_.editorText);
+    drawTimeBox(editorRect(kEditorMinute), times_[i].minute, entry_.field == 2, style_.editorText);
+    label(":", mouse() ? centre : 535.0f, mouse() ? titleY + 115 : 259.0f, style_.colonSize, kInk, true);
+    button(kHourUp, "▲", style_.arrowSize, 0xD8E8F2E8);
+    button(kHourDown, "▼", style_.arrowSize, 0xD8E8F2E8);
+    button(kMinuteUp, "▲", style_.arrowSize, 0xD8E8F2E8);
+    button(kMinuteDown, "▼", style_.arrowSize, 0xD8E8F2E8);
+    button(kLive, live_[i] ? "● Київський час (живий)" : "Теперішній час (Київ)", style_.liveSize,
+           live_[i] ? 0xB9D9F4FF : 0xD8E8F2E8);
+}
+void App::drawInfo() {
+    const Rect area = infoArea();
+    const float top = area.y - area.h * 0.5f, left = area.x - area.w * 0.5f;
+    const Spot page = spot(Slot::InfoPage);
+    label("Інфо", page.x, mouse() ? page.y - page.halfH * 0.68f : 178.0f, style_.infoTitle);
+    for (size_t n = 0; n < infoLines_.size(); ++n) {
+        const float y = top + style_.infoLine * (n + 0.5f) - infoScroll_;
+        // Lines fade out at the edges of the text area instead of being cut in half.
+        const float edge = std::min(y - top, top + area.h - y);
+        Color ink = rgba(kInk);
+        ink.a = std::clamp(edge / (style_.infoLine * 0.5f), 0.0f, 1.0f);
+        ink.a *= ink.a;
+        if (ink.a < 0.02f) continue;
+        renderer_.drawText(infoLines_[n], sx(left), sy(y), std::round(style_.infoSize * scale_), ink, false, true);
+    }    if (!mouse() && infoScrollMax_ > 0) {  // the PC version has no scroll bar
+        const float height = area.h;
+        const float visible = height / (height + infoScrollMax_);
+        const float thumb = top + height * (1 - visible) * (infoScroll_ / infoScrollMax_);
+        renderer_.drawBox(sx(978), sy(thumb), 7 * scale_, height * visible * scale_, 3.5f * scale_,
+                          rgba(0x6272D199), rgba(0x6272D199), 0);
+    }
+}
+
+
+====================================================================================================
+ФАЙЛ: cpp\core\renderer.h  —  опис малювання
+====================================================================================================
+
+// All drawing. Coordinates are screen pixels with the origin in the top-left corner.
+#pragma once
+
+#include <map>
+#include <string>
+#include <vector>
+
+#include "gl_api.h"
+#include "platform.h"
+
+struct Color {
+    float r, g, b, a;
+};
+
+inline Color rgba(unsigned value) {  // 0xRRGGBBAA
+    return {((value >> 24) & 255) / 255.0f, ((value >> 16) & 255) / 255.0f, ((value >> 8) & 255) / 255.0f,
+            (value & 255) / 255.0f};
+}
+
+struct CloudShape {
+    float cx, cy, halfW, halfH;
+    float seed = 0;
+    float hover = 0;
+    bool optimal = false;
+    bool large = false;
+    float alpha = 1;
+};
+
+struct Star {
+    float x, y, radius, alpha;
+};
+
+struct Segment {
+    float x1, y1, x2, y2;
+};
+
+class Renderer {
+public:
+    // Needs a current GL context. Returns false and fills error() on failure.
+    bool init(Platform* platform);
+    void destroy();        // while the context is still current
+    void contextLost();    // the context is already gone; just forget the handles
+    const std::string& error() const { return error_; }
+
+    void beginFrame(int width, int height);
+    void drawSky(float time, float fogX, float fogY, float clearStrength, float pxScale);
+    void drawVeil(float time, float amount);
+    void drawCloud(const CloudShape& c, float time, float pxScale);
+    // Clouds listed here dim the stars and lines that pass behind them.
+    void setOccluders(const std::vector<CloudShape>& clouds);
+    void drawLines(const std::vector<Segment>& lines, float thickness);
+    void drawStars(const std::vector<Star>& stars);
+    void drawBox(float x, float y, float w, float h, float radius, Color fill, Color border, float borderWidth);
+    // Text centred on (cx, cy), or starting at cx when leftAligned.
+    void drawText(const std::string& text, float cx, float cy, float px, Color color, bool bold = false,
+                  bool leftAligned = false);
+
+private:
+    struct Program {
+        GLuint id = 0;
+        std::map<std::string, GLint> uniforms;
+    };
+    struct Texture {
+        GLuint id = 0;
+        int width = 0, height = 0;
+        float advance = 0;
+    };
+
+    bool build(Program& p, const char* vs, const char* fs);
+    void use(Program& p);
+    GLint uni(Program& p, const char* name);
+    void quad(Program& p, float x, float y, float w, float h);
+    const Texture& textTexture(const std::string& text, int px, bool bold);
+    void clearTextCache();
+
+    Platform* platform_ = nullptr;
+    int width_ = 1, height_ = 1;
+    Program sky_, veil_, cloud_, star_, line_, box_, text_;
+    GLuint quadVao_ = 0, quadVbo_ = 0, starVao_ = 0, starVbo_ = 0, lineVao_ = 0, lineVbo_ = 0;
+    std::vector<float> occluders_;
+    std::map<std::string, Texture> textCache_;
+    std::string error_;
+};
+
+
+====================================================================================================
+ФАЙЛ: cpp\core\renderer.cpp  —  малювання через OpenGL
+====================================================================================================
+
+#include "renderer.h"
+
+#include <algorithm>
+#include <cmath>
+
+#include "shaders.h"
+
+namespace {
+
+constexpr int kMaxOccluders = 16;
+constexpr size_t kMaxCachedTexts = 200;
+
+GLuint compile(GLenum type, const char* body, std::string& error) {
+    const char* parts[] = {GLSL_HEADER, body};
+    GLuint s = glCreateShader(type);
+    glShaderSource(s, 2, parts, nullptr);
+    glCompileShader(s);
+    GLint ok = 0;
+    glGetShaderiv(s, GL_COMPILE_STATUS, &ok);
+    if (!ok) {
+        char log[2048] = {};
+        glGetShaderInfoLog(s, sizeof(log) - 1, nullptr, log);
+        error = log;
+        glDeleteShader(s);
+        return 0;
+    }
+    return s;
+}
+
+void attribute(GLuint index, int size, int stride, int offset) {
+    glEnableVertexAttribArray(index);
+    glVertexAttribPointer(index, size, GL_FLOAT, GL_FALSE, stride * sizeof(float),
+                          reinterpret_cast<const void*>(offset * sizeof(float)));
+}
+
+}  // namespace
+
+bool Renderer::build(Program& p, const char* vs, const char* fs) {
+    GLuint v = compile(GL_VERTEX_SHADER, vs, error_);
+    if (!v) return false;
+    GLuint f = compile(GL_FRAGMENT_SHADER, fs, error_);
+    if (!f) {
+        glDeleteShader(v);
+        return false;
+    }
+    p.id = glCreateProgram();
+    glAttachShader(p.id, v);
+    glAttachShader(p.id, f);
+    glLinkProgram(p.id);
+    glDeleteShader(v);
+    glDeleteShader(f);
+    GLint ok = 0;
+    glGetProgramiv(p.id, GL_LINK_STATUS, &ok);
+    if (!ok) {
+        char log[2048] = {};
+        glGetProgramInfoLog(p.id, sizeof(log) - 1, nullptr, log);
+        error_ = log;
+        return false;
+    }
+    p.uniforms.clear();
+    return true;
+}
+
+bool Renderer::init(Platform* platform) {
+    platform_ = platform;
+    if (!build(sky_, shaders::kQuadVs, shaders::kSkyFs) || !build(veil_, shaders::kQuadVs, shaders::kVeilFs) ||
+        !build(cloud_, shaders::kQuadVs, shaders::kCloudFs) || !build(star_, shaders::kStarVs, shaders::kStarFs) ||
+        !build(line_, shaders::kLineVs, shaders::kLineFs) || !build(box_, shaders::kQuadVs, shaders::kBoxFs) ||
+        !build(text_, shaders::kQuadVs, shaders::kTextFs)) {
+        return false;
+    }
+
+    // Two triangles: position (0..1) followed by texture coordinate.
+    const float quad[] = {0, 0, 0, 0, 1, 0, 1, 0, 1, 1, 1, 1, 0, 0, 0, 0, 1, 1, 1, 1, 0, 1, 0, 1};
+    glGenVertexArrays(1, &quadVao_);
+    glBindVertexArray(quadVao_);
+    glGenBuffers(1, &quadVbo_);
+    glBindBuffer(GL_ARRAY_BUFFER, quadVbo_);
+    glBufferData(GL_ARRAY_BUFFER, sizeof(quad), quad, GL_STATIC_DRAW);
+    attribute(0, 2, 4, 0);
+    attribute(1, 2, 4, 2);
+
+    glGenVertexArrays(1, &starVao_);
+    glBindVertexArray(starVao_);
+    glGenBuffers(1, &starVbo_);
+    glBindBuffer(GL_ARRAY_BUFFER, starVbo_);
+    attribute(0, 2, 6, 0);  // corner
+    attribute(1, 2, 6, 2);  // centre
+    attribute(2, 1, 6, 4);  // radius
+    attribute(3, 1, 6, 5);  // alpha
+
+    glGenVertexArrays(1, &lineVao_);
+    glBindVertexArray(lineVao_);
+    glGenBuffers(1, &lineVbo_);
+    glBindBuffer(GL_ARRAY_BUFFER, lineVbo_);
+    attribute(0, 2, 2, 0);
+
+    glBindVertexArray(0);
+    return true;
+}
+
+void Renderer::destroy() {
+    clearTextCache();
+    for (Program* p : {&sky_, &veil_, &cloud_, &star_, &line_, &box_, &text_}) {
+        if (p->id) glDeleteProgram(p->id);
+        *p = Program();
+    }
+    const GLuint vaos[] = {quadVao_, starVao_, lineVao_};
+    const GLuint vbos[] = {quadVbo_, starVbo_, lineVbo_};
+    if (quadVao_) {
+        glDeleteVertexArrays(3, vaos);
+        glDeleteBuffers(3, vbos);
+    }
+    contextLost();
+}
+
+void Renderer::contextLost() {
+    for (Program* p : {&sky_, &veil_, &cloud_, &star_, &line_, &box_, &text_}) *p = Program();
+    quadVao_ = quadVbo_ = starVao_ = starVbo_ = lineVao_ = lineVbo_ = 0;
+    textCache_.clear();
+}
+
+void Renderer::beginFrame(int width, int height) {
+    width_ = std::max(width, 1);
+    height_ = std::max(height, 1);
+    // Evict text only between frames so references stay valid while drawing.
+    if (textCache_.size() > kMaxCachedTexts) clearTextCache();
+    glViewport(0, 0, width_, height_);
+    glDisable(GL_DEPTH_TEST);
+    glEnable(GL_BLEND);
+    glBlendFunc(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA);
+    glClearColor(0.05f, 0.07f, 0.12f, 1.0f);
+    glClear(GL_COLOR_BUFFER_BIT);
+    occluders_.clear();
+}
+
+void Renderer::use(Program& p) {
+    glUseProgram(p.id);
+    glUniform2f(uni(p, "u_res"), static_cast<float>(width_), static_cast<float>(height_));
+}
+
+GLint Renderer::uni(Program& p, const char* name) {
+    auto it = p.uniforms.find(name);
+    if (it != p.uniforms.end()) return it->second;
+    GLint location = glGetUniformLocation(p.id, name);
+    p.uniforms[name] = location;
+    return location;
+}
+
+void Renderer::quad(Program& p, float x, float y, float w, float h) {
+    glUniform4f(uni(p, "u_rect"), x, y, w, h);
+    glBindVertexArray(quadVao_);
+    glDrawArrays(GL_TRIANGLES, 0, 6);
+}
+
+void Renderer::drawSky(float time, float fogX, float fogY, float clearStrength, float pxScale) {
+    use(sky_);
+    glUniform1f(uni(sky_, "u_time"), time);
+    glUniform2f(uni(sky_, "u_fogMouse"), fogX, fogY);
+    glUniform1f(uni(sky_, "u_fogClearStrength"), clearStrength);
+    glUniform1f(uni(sky_, "u_pxScale"), pxScale);
+    quad(sky_, 0, 0, static_cast<float>(width_), static_cast<float>(height_));
+}
+
+void Renderer::drawVeil(float time, float amount) {
+    use(veil_);
+    glUniform1f(uni(veil_, "u_time"), time);
+    glUniform1f(uni(veil_, "u_transitionFog"), amount);
+    quad(veil_, 0, 0, static_cast<float>(width_), static_cast<float>(height_));
+}
+
+void Renderer::drawCloud(const CloudShape& c, float time, float pxScale) {
+    use(cloud_);
+    glUniform4f(uni(cloud_, "u_cloudRect"), c.cx, c.cy, c.halfW, c.halfH);
+    glUniform1f(uni(cloud_, "u_time"), time);
+    glUniform1f(uni(cloud_, "u_seed"), c.seed);
+    glUniform1f(uni(cloud_, "u_hover"), c.hover);
+    glUniform1f(uni(cloud_, "u_optimal"), c.optimal ? 1.0f : 0.0f);
+    glUniform1f(uni(cloud_, "u_alphaScale"), c.alpha);
+    glUniform1f(uni(cloud_, "u_isLargeInfo"), c.large ? 1.0f : 0.0f);
+    glUniform1f(uni(cloud_, "u_pxScale"), pxScale);
+    const float pad = 1.4f;
+    quad(cloud_, c.cx - c.halfW * pad, c.cy - c.halfH * pad, c.halfW * pad * 2, c.halfH * pad * 2);
+}
+
+void Renderer::setOccluders(const std::vector<CloudShape>& clouds) {
+    occluders_.clear();
+    for (const auto& c : clouds) {
+        if (occluders_.size() >= kMaxOccluders * 4) break;
+        occluders_.insert(occluders_.end(), {c.cx, c.cy, c.halfW, c.halfH});
+    }
+}
+
+void Renderer::drawLines(const std::vector<Segment>& lines, float thickness) {
+    // Wide GL lines are not guaranteed on mobile GPUs, so each line is a thin quad.
+    std::vector<float> v;
+    v.reserve(lines.size() * 12);
+    for (const auto& s : lines) {
+        const float dx = s.x2 - s.x1, dy = s.y2 - s.y1;
+        const float len = std::sqrt(dx * dx + dy * dy);
+        if (len < 0.01f) continue;
+        const float nx = -dy / len * thickness * 0.5f, ny = dx / len * thickness * 0.5f;
+        v.insert(v.end(), {s.x1 + nx, s.y1 + ny, s.x1 - nx, s.y1 - ny, s.x2 - nx, s.y2 - ny,
+                           s.x1 + nx, s.y1 + ny, s.x2 - nx, s.y2 - ny, s.x2 + nx, s.y2 + ny});
+    }
+    if (v.empty()) return;
+    use(line_);
+    const int count = static_cast<int>(occluders_.size() / 4);
+    glUniform1i(uni(line_, "u_cloudCount"), count);
+    if (count) glUniform4fv(uni(line_, "u_clouds"), count, occluders_.data());
+    glUniform1f(uni(line_, "u_alphaScale"), 1.0f);
+    glBindVertexArray(lineVao_);
+    glBindBuffer(GL_ARRAY_BUFFER, lineVbo_);
+    glBufferData(GL_ARRAY_BUFFER, v.size() * sizeof(float), v.data(), GL_STREAM_DRAW);
+    glDrawArrays(GL_TRIANGLES, 0, static_cast<GLsizei>(v.size() / 2));
+}
+
+void Renderer::drawStars(const std::vector<Star>& stars) {
+    static const float corners[6][2] = {{0, 0}, {1, 0}, {1, 1}, {0, 0}, {1, 1}, {0, 1}};
+    std::vector<float> v;
+    v.reserve(stars.size() * 36);
+    for (const auto& s : stars) {
+        for (const auto& c : corners) v.insert(v.end(), {c[0], c[1], s.x, s.y, s.radius, s.alpha});
+    }
+    if (v.empty()) return;
+    use(star_);
+    const int count = static_cast<int>(occluders_.size() / 4);
+    glUniform1i(uni(star_, "u_cloudCount"), count);
+    if (count) glUniform4fv(uni(star_, "u_clouds"), count, occluders_.data());
+    glUniform1f(uni(star_, "u_alphaScale"), 1.0f);
+    glBindVertexArray(starVao_);
+    glBindBuffer(GL_ARRAY_BUFFER, starVbo_);
+    glBufferData(GL_ARRAY_BUFFER, v.size() * sizeof(float), v.data(), GL_STREAM_DRAW);
+    glDrawArrays(GL_TRIANGLES, 0, static_cast<GLsizei>(v.size() / 6));
+}
+
+void Renderer::drawBox(float x, float y, float w, float h, float radius, Color fill, Color border,
+                       float borderWidth) {
+    use(box_);
+    glUniform2f(uni(box_, "u_size"), w, h);
+    glUniform1f(uni(box_, "u_radius"), radius);
+    glUniform4f(uni(box_, "u_fill"), fill.r, fill.g, fill.b, fill.a);
+    glUniform4f(uni(box_, "u_border"), border.r, border.g, border.b, border.a);
+    glUniform1f(uni(box_, "u_borderWidth"), borderWidth);
+    glUniform1f(uni(box_, "u_alphaScale"), 1.0f);
+    quad(box_, x, y, w, h);
+}
+
+const Renderer::Texture& Renderer::textTexture(const std::string& text, int px, bool bold) {
+    const std::string key = std::to_string(px) + (bold ? "b|" : "r|") + text;
+    auto it = textCache_.find(key);
+    if (it != textCache_.end()) return it->second;
+
+    TextImage image = platform_->rasterizeText(text, static_cast<float>(px), bold);
+    Texture t;
+    if (image.width > 0 && image.height > 0 &&
+        image.alpha.size() == static_cast<size_t>(image.width) * image.height) {
+        std::vector<uint8_t> pixels(image.alpha.size() * 4, 255);
+        for (size_t i = 0; i < image.alpha.size(); ++i) pixels[i * 4 + 3] = image.alpha[i];
+        glGenTextures(1, &t.id);
+        glBindTexture(GL_TEXTURE_2D, t.id);
+        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
+        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
+        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
+        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
+        glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA8, image.width, image.height, 0, GL_RGBA, GL_UNSIGNED_BYTE,
+                     pixels.data());
+        t.width = image.width;
+        t.height = image.height;
+        t.advance = image.advance;
+    }
+    return textCache_.emplace(key, t).first->second;
+}
+
+void Renderer::drawText(const std::string& text, float cx, float cy, float px, Color color, bool bold,
+                        bool leftAligned) {
+    if (text.empty()) return;
+    const Texture& t = textTexture(text, std::max(1, static_cast<int>(std::lround(px))), bold);
+    if (!t.id) return;
+    if (leftAligned) cx += t.advance * 0.5f;
+    use(text_);
+    glActiveTexture(GL_TEXTURE0);
+    glBindTexture(GL_TEXTURE_2D, t.id);
+    glUniform1i(uni(text_, "u_tex"), 0);
+    glUniform4f(uni(text_, "u_color"), color.r, color.g, color.b, color.a);
+    glUniform1f(uni(text_, "u_alphaScale"), 1.0f);
+    // Snap to whole pixels to keep glyph edges sharp.
+    quad(text_, std::round(cx - t.width * 0.5f), std::round(cy - t.height * 0.5f), static_cast<float>(t.width),
+         static_cast<float>(t.height));
+}
+
+void Renderer::clearTextCache() {
+    for (auto& entry : textCache_) {
+        if (entry.second.id) glDeleteTextures(1, &entry.second.id);
+    }
+    textCache_.clear();
+}
+
+
+====================================================================================================
+ФАЙЛ: cpp\core\shaders.h  —  шейдери: небо, туман, хмаринки, зорі
+====================================================================================================
+
+// Shaders taken from the original PC program. The #version line is added at run time
+// (GLSL ES 3.00 on Android, GLSL 3.30 in the desktop preview).
+// u_pxScale and u_color were added for high-density touch screens.
+#pragma once
+
+namespace shaders {
+
+inline const char* kQuadVs = R"GLSL(
+layout (location = 0) in vec2 aPos;
+layout (location = 1) in vec2 aUv;
+uniform vec4 u_rect; // x, y, w, h in pixel coords (top-left origin)
+uniform vec2 u_res;
+out vec2 vUv;
+void main() {
+    vUv = aUv;
+    vec2 px = u_rect.xy + aPos * u_rect.zw;
+    vec2 ndc = vec2((px.x / u_res.x) * 2.0 - 1.0, 1.0 - (px.y / u_res.y) * 2.0);
+    gl_Position = vec4(ndc, 0.0, 1.0);
+}
+)GLSL";
+
+inline const char* kSkyFs = R"GLSL(
+uniform vec2 u_res;
+uniform float u_time;
+uniform vec2 u_fogMouse;
+uniform float u_fogClearStrength;
+uniform float u_pxScale;
+out vec4 FragColor;
+
+float hash21(vec2 p) {
+    p = fract(p * vec2(123.34, 456.21));
+    p += dot(p, p + 45.32);
+    return fract(p.x * p.y);
+}
+
+float valueNoise(vec2 p) {
+    vec2 i = floor(p);
+    vec2 f = fract(p);
+    f = f * f * (3.0 - 2.0 * f);
+    float a = hash21(i);
+    float b = hash21(i + vec2(1.0, 0.0));
+    float c = hash21(i + vec2(0.0, 1.0));
+    float d = hash21(i + vec2(1.0, 1.0));
+    return mix(mix(a, b, f.x), mix(c, d, f.x), f.y);
+}
+
+float fbm(vec2 p) {
+    float v = 0.0;
+    float amp = 0.5;
+    mat2 rot = mat2(0.80, -0.60, 0.60, 0.80);
+    for (int i = 0; i < 5; ++i) {
+        v += amp * valueNoise(p);
+        p = rot * p * 2.03 + vec2(17.1, 31.7);
+        amp *= 0.5;
+    }
+    return v;
+}
+
+void main() {
+    vec2 fragPx = vec2(gl_FragCoord.x, u_res.y - gl_FragCoord.y);
+    vec2 uv = fragPx / u_res;
+    float aspect = u_res.x / max(u_res.y, 1.0);
+    vec2 p = vec2(uv.x * aspect, uv.y);
+
+    // Deep midnight navy sky gradient
+    vec3 skyTop = vec3(0.043, 0.063, 0.110);
+    vec3 skyMid = vec3(0.075, 0.106, 0.173);
+    vec3 skyBot = vec3(0.051, 0.075, 0.129);
+    vec3 baseSky = mix(skyTop, skyMid, smoothstep(0.0, 0.55, uv.y));
+    baseSky = mix(baseSky, skyBot, smoothstep(0.55, 1.0, uv.y));
+
+    // Slow circular + gentle wavy drift of ambient mist
+    vec2 circleA = vec2(cos(u_time * 0.13), sin(u_time * 0.13)) * 0.14;
+    vec2 circleB = vec2(cos(-u_time * 0.09 + 1.4), sin(-u_time * 0.09 + 1.4)) * 0.11;
+    vec2 wave = vec2(sin(p.y * 3.1 + u_time * 0.24), cos(p.x * 2.4 - u_time * 0.19)) * 0.035;
+
+    float n1 = fbm(p * 2.7 + circleA + wave);
+    float n2 = fbm(p * 4.6 + circleB - wave * 0.8 + vec2(4.2, 8.7));
+    float mist = smoothstep(0.28, 0.82, n1 * 0.65 + n2 * 0.42);
+
+    // Slightly denser soft fog framing the lower and side edges like the sketch
+    float edgeGlow = smoothstep(0.15, 0.95, length((uv - vec2(0.5, 0.44)) * vec2(1.15, 1.0)));
+    float fogDensity = mist * (0.28 + 0.30 * edgeGlow);
+
+    // Small cursor-sized fog parting
+    float distMouse = length(fragPx - u_fogMouse);
+    float cursorMask = mix(1.0, smoothstep(10.0 * u_pxScale, 44.0 * u_pxScale, distMouse), u_fogClearStrength * 0.88);
+    fogDensity *= cursorMask;
+
+    vec3 fogColor = vec3(0.52, 0.60, 0.69);
+    vec3 finalCol = mix(baseSky, fogColor, clamp(fogDensity, 0.0, 0.58));
+    FragColor = vec4(finalCol, 1.0);
+}
+)GLSL";
+
+inline const char* kVeilFs = R"GLSL(
+uniform vec2 u_res;
+uniform float u_time;
+uniform float u_transitionFog;
+out vec4 FragColor;
+
+float hash21(vec2 p) {
+    p = fract(p * vec2(123.34, 456.21));
+    p += dot(p, p + 45.32);
+    return fract(p.x * p.y);
+}
+
+float valueNoise(vec2 p) {
+    vec2 i = floor(p);
+    vec2 f = fract(p);
+    f = f * f * (3.0 - 2.0 * f);
+    float a = hash21(i);
+    float b = hash21(i + vec2(1.0, 0.0));
+    float c = hash21(i + vec2(0.0, 1.0));
+    float d = hash21(i + vec2(1.0, 1.0));
+    return mix(mix(a, b, f.x), mix(c, d, f.x), f.y);
+}
+
+float fbm(vec2 p) {
+    float v = 0.0;
+    float amp = 0.5;
+    mat2 rot = mat2(0.80, -0.60, 0.60, 0.80);
+    for (int i = 0; i < 5; ++i) {
+        v += amp * valueNoise(p);
+        p = rot * p * 2.03 + vec2(17.1, 31.7);
+        amp *= 0.5;
+    }
+    return v;
+}
+
+void main() {
+    vec2 fragPx = vec2(gl_FragCoord.x, u_res.y - gl_FragCoord.y);
+    vec2 uv = fragPx / u_res;
+    float aspect = u_res.x / max(u_res.y, 1.0);
+    vec2 p = vec2(uv.x * aspect, uv.y);
+
+    vec2 drift = vec2(cos(u_time * 0.28), sin(u_time * 0.22)) * 0.18;
+    float n = fbm(p * 2.8 + drift);
+    float n2 = fbm(p * 5.1 - drift * 0.7 + vec2(3.1, 9.4));
+    float swirl = n * 0.65 + n2 * 0.35;
+
+    // Gentle billowing sweep across screen during tab switches
+    float veil = smoothstep(0.15 - u_transitionFog * 0.35, 0.85 - u_transitionFog * 0.45, swirl);
+    float alpha = clamp(mix(veil * 0.75, 0.94, u_transitionFog) * u_transitionFog, 0.0, 0.96);
+
+    vec3 fogCol = mix(vec3(0.18, 0.24, 0.33), vec3(0.46, 0.54, 0.64), swirl);
+    FragColor = vec4(fogCol, alpha);
+}
+)GLSL";
+
+inline const char* kCloudFs = R"GLSL(
+in vec2 vUv;
+uniform vec2 u_res;
+uniform vec4 u_cloudRect; // cx, cy, halfW, halfH in pixels
+uniform float u_time;
+uniform float u_seed;
+uniform float u_hover;
+uniform float u_optimal;
+uniform float u_alphaScale;
+uniform float u_isLargeInfo;
+uniform float u_pxScale;
+out vec4 FragColor;
+
+float hash21(vec2 p) {
+    p = fract(p * vec2(123.34, 456.21));
+    p += dot(p, p + 45.32);
+    return fract(p.x * p.y);
+}
+
+float valueNoise(vec2 p) {
+    vec2 i = floor(p);
+    vec2 f = fract(p);
+    f = f * f * (3.0 - 2.0 * f);
+    float a = hash21(i);
+    float b = hash21(i + vec2(1.0, 0.0));
+    float c = hash21(i + vec2(0.0, 1.0));
+    float d = hash21(i + vec2(1.0, 1.0));
+    return mix(mix(a, b, f.x), mix(c, d, f.x), f.y);
+}
+
+float fbm(vec2 p) {
+    float v = 0.0;
+    float amp = 0.5;
+    mat2 rot = mat2(0.80, -0.60, 0.60, 0.80);
+    for (int i = 0; i < 4; ++i) {
+        v += amp * valueNoise(p);
+        p = rot * p * 2.02 + vec2(11.3, 27.9);
+        amp *= 0.5;
+    }
+    return v;
+}
+
+float sparkleShape(vec2 p, float size) {
+    vec2 q = abs(p) / max(size, 0.0001);
+    float crossArm = exp(-q.x * 3.8) * exp(-q.y * 15.0) + exp(-q.y * 3.8) * exp(-q.x * 15.0);
+    float core = exp(-dot(q, q) * 3.0);
+    return clamp(crossArm * 0.85 + core * 0.9, 0.0, 1.0);
+}
+
+void main() {
+    vec2 fragPx = vec2(gl_FragCoord.x, u_res.y - gl_FragCoord.y);
+    vec2 rel = fragPx - u_cloudRect.xy;
+    vec2 halfSize = u_cloudRect.zw;
+    vec2 np = rel / halfSize; // ~[-1..1] inside cloud
+
+    // Rounded box / super-ellipse core SDF so wide & large clouds retain uniform shape
+    float roundPower = (u_isLargeInfo > 0.5) ? 3.8 : 2.6;
+    vec2 ap = abs(np);
+    float baseDist = pow(pow(ap.x, roundPower) + pow(ap.y, roundPower), 1.0 / roundPower);
+
+    // Organic puffy cloud lobes + painterly FBM perturbation
+    float angle = atan(np.y, np.x);
+    float lobeFreq1 = (u_isLargeInfo > 0.5) ? 7.0 : 5.0;
+    float lobeFreq2 = (u_isLargeInfo > 0.5) ? 11.0 : 8.0;
+    float lobes = 0.065 * sin(angle * lobeFreq1 + u_seed * 3.1)
+                + 0.045 * cos(angle * lobeFreq2 - u_seed * 4.7)
+                + 0.030 * sin(np.x * 6.5 + u_seed * 2.3);
+    float noisePerturb = (fbm(np * 3.4 + vec2(u_seed * 5.7, u_seed * 2.1)) - 0.5) * 0.24;
+
+    float d = baseDist - 0.78 + lobes + noisePerturb;
+
+    // Soft feathered painterly outer alpha + crisp luminous core
+    float cloudAlpha = 1.0 - smoothstep(-0.08, 0.23, d);
+    float innerCore = 1.0 - smoothstep(-0.34, 0.04, d);
+
+    // Painterly ice-blue / misty-white cloud colors matching sketches
+    vec3 rimCol = vec3(0.46, 0.54, 0.62);
+    vec3 midCol = vec3(0.75, 0.84, 0.89);
+    vec3 coreCol = vec3(0.89, 0.945, 0.975);
+
+    vec3 col = mix(rimCol, midCol, smoothstep(0.22, -0.05, d));
+    col = mix(col, coreCol, innerCore);
+
+    // Hover brightening
+    col += vec3(0.055, 0.065, 0.08) * u_hover * cloudAlpha;
+
+    // Optimal cycle soft golden aura + subtle rim shimmer + twinkling star sparkles
+    vec3 totalCol = col;
+    float totalAlpha = cloudAlpha;
+
+    if (u_optimal > 0.5) {
+        float pulse = 0.68 + 0.32 * sin(u_time * 2.2 + u_seed * 4.0);
+        float halo = exp(-max(d, -0.15) * 5.2) * (1.0 - innerCore * 0.78);
+        vec3 goldGlow = vec3(1.0, 0.90, 0.58);
+
+        // Gentle moving shimmer wave across the cloud rim
+        float shimmerWave = exp(-pow(fract(np.x * 0.35 - u_time * 0.26 + u_seed) - 0.5, 2.0) * 32.0);
+        float rimMask = (1.0 - smoothstep(-0.22, 0.14, abs(d)));
+        totalCol += goldGlow * (0.20 * pulse * rimMask + 0.24 * shimmerWave * cloudAlpha);
+
+        // Two delicate 4-point star sparkles near upper-right and lower-left of the optimal cloud
+        vec2 sp1 = rel - halfSize * vec2(0.68, -0.58);
+        vec2 sp2 = rel - halfSize * vec2(-0.72, 0.52);
+        vec2 sp3 = rel - halfSize * vec2(0.32, 0.66);
+        float tw1 = 0.45 + 0.55 * max(0.0, sin(u_time * 3.1 + u_seed * 5.0));
+        float tw2 = 0.45 + 0.55 * max(0.0, sin(u_time * 2.6 + u_seed * 8.3 + 2.1));
+        float tw3 = 0.40 + 0.60 * max(0.0, sin(u_time * 3.6 + u_seed * 2.7 + 4.0));
+
+        float spark = sparkleShape(sp1, 9.5 * u_pxScale * tw1) * tw1
+                    + sparkleShape(sp2, 8.0 * u_pxScale * tw2) * tw2
+                    + sparkleShape(sp3, 6.5 * u_pxScale * tw3) * tw3;
+
+        totalCol = mix(totalCol, vec3(1.0, 0.95, 0.76), clamp(spark + halo * 0.38 * pulse, 0.0, 1.0));
+        totalAlpha = max(totalAlpha, clamp(halo * 0.42 * pulse + spark * 0.95, 0.0, 1.0));
+    }
+
+    FragColor = vec4(totalCol, totalAlpha * u_alphaScale);
+}
+)GLSL";
+
+inline const char* kStarVs = R"GLSL(
+layout (location = 0) in vec2 aPos;       // Quad corner 0..1
+layout (location = 1) in vec2 aCenter;    // Star center in pixels
+layout (location = 2) in float aRadius;   // Star radius in pixels
+layout (location = 3) in float aAlpha;    // Star brightness/alpha
+uniform vec2 u_res;
+out vec2 vLocal;
+out float vAlpha;
+void main() {
+    vLocal = (aPos - 0.5) * 2.0;
+    vAlpha = aAlpha;
+    float extent = aRadius * 3.2;
+    vec2 px = aCenter + vLocal * extent;
+    vec2 ndc = vec2((px.x / u_res.x) * 2.0 - 1.0, 1.0 - (px.y / u_res.y) * 2.0);
+    gl_Position = vec4(ndc, 0.0, 1.0);
+}
+)GLSL";
+
+inline const char* kStarFs = R"GLSL(
+in vec2 vLocal;
+in float vAlpha;
+uniform vec2 u_res;
+uniform vec4 u_clouds[16];
+uniform int u_cloudCount;
+uniform float u_alphaScale;
+out vec4 FragColor;
+
+float computeCloudOcclusion(vec2 fragPx) {
+    float occ = 0.0;
+    for (int i = 0; i < 16; ++i) {
+        if (i >= u_cloudCount) break;
+        vec2 rel = (fragPx - u_clouds[i].xy) / max(u_clouds[i].zw * vec2(0.86, 0.76), vec2(1.0));
+        float d = length(rel);
+        float m = 1.0 - smoothstep(0.65, 1.08, d);
+        occ = max(occ, m);
+    }
+    return occ;
+}
+
+void main() {
+    float r = length(vLocal);
+    float core = exp(-r * r * 11.0);
+    float halo = exp(-r * r * 2.6) * 0.45;
+    // Fade the glow out before the edge of its square so large stars stay round.
+    float intensity = (core + halo) * (1.0 - smoothstep(0.55, 1.0, r));
+    if (intensity < 0.01) discard;
+
+    vec2 fragPx = vec2(gl_FragCoord.x, u_res.y - gl_FragCoord.y);
+    float occ = computeCloudOcclusion(fragPx);
+    float hideFactor = mix(1.0, 0.16, occ);
+
+    vec3 starCol = vec3(0.92, 0.87, 0.64);
+    FragColor = vec4(starCol, intensity * vAlpha * hideFactor * u_alphaScale);
+}
+)GLSL";
+
+inline const char* kLineVs = R"GLSL(
+layout (location = 0) in vec2 aPos; // pixel coords
+uniform vec2 u_res;
+void main() {
+    vec2 ndc = vec2((aPos.x / u_res.x) * 2.0 - 1.0, 1.0 - (aPos.y / u_res.y) * 2.0);
+    gl_Position = vec4(ndc, 0.0, 1.0);
+}
+)GLSL";
+
+inline const char* kLineFs = R"GLSL(
+uniform vec2 u_res;
+uniform vec4 u_clouds[16];
+uniform int u_cloudCount;
+uniform float u_alphaScale;
+out vec4 FragColor;
+
+float computeCloudOcclusion(vec2 fragPx) {
+    float occ = 0.0;
+    for (int i = 0; i < 16; ++i) {
+        if (i >= u_cloudCount) break;
+        vec2 rel = (fragPx - u_clouds[i].xy) / max(u_clouds[i].zw * vec2(0.86, 0.76), vec2(1.0));
+        float d = length(rel);
+        float m = 1.0 - smoothstep(0.65, 1.08, d);
+        occ = max(occ, m);
+    }
+    return occ;
+}
+
+void main() {
+    vec2 fragPx = vec2(gl_FragCoord.x, u_res.y - gl_FragCoord.y);
+    float occ = computeCloudOcclusion(fragPx);
+    float hideFactor = mix(1.0, 0.14, occ);
+
+    vec3 lineCol = vec3(0.76, 0.72, 0.52);
+    FragColor = vec4(lineCol, 0.58 * hideFactor * u_alphaScale);
+}
+)GLSL";
+
+inline const char* kBoxFs = R"GLSL(
+in vec2 vUv;
+uniform vec2 u_size;
+uniform float u_radius;
+uniform vec4 u_fill;
+uniform vec4 u_border;
+uniform float u_borderWidth;
+uniform float u_alphaScale;
+out vec4 FragColor;
+
+float roundedBoxSdf(vec2 p, vec2 b, float r) {
+    vec2 q = abs(p) - b + r;
+    return length(max(q, 0.0)) + min(max(q.x, q.y), 0.0) - r;
+}
+
+void main() {
+    vec2 p = (vUv - 0.5) * u_size;
+    float d = roundedBoxSdf(p, u_size * 0.5, u_radius);
+    float outerAlpha = 1.0 - smoothstep(-0.75, 0.75, d);
+    float innerMask = 1.0 - smoothstep(-u_borderWidth - 0.75, -u_borderWidth + 0.75, d);
+    vec4 col = mix(u_border, u_fill, innerMask);
+    FragColor = vec4(col.rgb, col.a * outerAlpha * u_alphaScale);
+}
+)GLSL";
+
+inline const char* kTextFs = R"GLSL(
+in vec2 vUv;
+uniform sampler2D u_tex;
+uniform float u_alphaScale;
+uniform vec4 u_color;
+out vec4 FragColor;
+void main() {
+    vec4 c = texture(u_tex, vUv);
+    FragColor = vec4(u_color.rgb, c.a * u_color.a * u_alphaScale);
+}
+)GLSL";
+
+}  // namespace shaders
+
+
+====================================================================================================
+ФАЙЛ: cpp\core\sky_data.h  —  розташування зірок і сузір'їв
+====================================================================================================
+
+// Star and constellation positions measured on the original 1280x760 window.
+#pragma once
+
+#include <initializer_list>
+#include <vector>
+
+namespace sky_data {
+
+struct Position {
+    float x, y;
+};
+
+inline const std::vector<std::vector<Position>>& constellations() {
+    static const std::vector<std::vector<Position>> data = {
+        {{51, 167}, {90, 258}, {128, 152}, {230, 122}, {282, 182}, {320, 137}},
+        {{397, 137}, {473, 144}, {537, 114}},
+        {{960, 273}, {998, 311}, {1101, 228}, {1139, 167}, {1177, 243}, {1229, 182}},
+        {{64, 425}, {115, 471}, {77, 547}, {153, 577}},
+        {{1011, 547}, {986, 585}, {1024, 623}, {1062, 585}, {1113, 616}},
+        {{1229, 486}, {1216, 547}, {1178, 585}, {1216, 623}},
+        {{90, 722}, {77, 638}, {141, 631}, {218, 707}},
+        {{601, 647}, {563, 691}, {640, 714}, {717, 722}},
+    };
+    return data;
+}
+
+inline const std::vector<Position>& loneStars() {
+    static const std::vector<Position> data = {
+        {213, 49},   {491, 43},   {461, 61},   {369, 85},   {347, 97},   {807, 96},   {1236, 50},
+        {128, 109},  {150, 137},  {222, 221},  {277, 218},  {285, 217},  {355, 283},  {68, 318},
+        {224, 339},  {240, 372},  {262, 379},  {41, 419},   {128, 472},  {176, 545},  {176, 565},
+        {181, 565},  {132, 585},  {130, 592},  {146, 605},  {163, 655},  {407, 644},  {477, 658},
+        {502, 695},  {591, 680},  {619, 684},  {627, 692},  {752, 713},  {838, 698},  {904, 653},
+        {852, 636},  {1068, 657}, {1061, 605}, {1115, 506}, {1066, 483}, {1174, 530}, {915, 487},
+        {1004, 422}, {972, 175},  {1003, 221}, {1097, 191}, {1125, 261}, {1185, 195}, {1106, 325},
+        {1077, 356}, {1221, 319}, {1227, 310}, {1250, 302}, {1249, 331}, {958, 361},  {970, 355},
+        {851, 356},  {495, 328},  {604, 354},  {684, 368},  {558, 531},  {652, 525},
+    };
+    return data;
+}
+
+}  // namespace sky_data
+
+
+====================================================================================================
+ФАЙЛ: cpp\core\gl_api.h  —  функції OpenGL
+====================================================================================================
+
+// OpenGL ES 3.0 on Android; the same subset of desktop OpenGL 3.3 for the Windows preview.
+#pragma once
+
+#ifdef __ANDROID__
+
+#include <GLES3/gl3.h>
+#define GLSL_HEADER "#version 300 es\nprecision highp float;\nprecision highp int;\n"
+
+inline bool loadGlFunctions() { return true; }
+
+#else
+
+#include <windows.h>
+#include <GL/gl.h>
+#include <cstddef>
+#ifdef PREVIEW_GLES  // compile exactly what the phone gets
+#define GLSL_HEADER "#version 300 es\nprecision highp float;\nprecision highp int;\n"
+#else
+#define GLSL_HEADER "#version 330 core\n"
+#endif
+
+typedef char GLchar;
+typedef ptrdiff_t GLsizeiptr;
+typedef ptrdiff_t GLintptr;
+
+#define GL_ARRAY_BUFFER 0x8892
+#define GL_STATIC_DRAW 0x88E4
+#define GL_STREAM_DRAW 0x88E0
+#define GL_FRAGMENT_SHADER 0x8B30
+#define GL_VERTEX_SHADER 0x8B31
+#define GL_COMPILE_STATUS 0x8B81
+#define GL_LINK_STATUS 0x8B82
+#define GL_TEXTURE0 0x84C0
+#define GL_CLAMP_TO_EDGE 0x812F
+#ifndef GL_RGBA8
+#define GL_RGBA8 0x8058
+#endif
+
+#define APP_GL_FUNCTIONS(X)                                                                          \
+    X(GLuint, glCreateShader, (GLenum))                                                          \
+    X(void, glShaderSource, (GLuint, GLsizei, const GLchar* const*, const GLint*))               \
+    X(void, glCompileShader, (GLuint))                                                           \
+    X(void, glGetShaderiv, (GLuint, GLenum, GLint*))                                             \
+    X(void, glGetShaderInfoLog, (GLuint, GLsizei, GLsizei*, GLchar*))                            \
+    X(void, glDeleteShader, (GLuint))                                                            \
+    X(GLuint, glCreateProgram, (void))                                                           \
+    X(void, glAttachShader, (GLuint, GLuint))                                                    \
+    X(void, glLinkProgram, (GLuint))                                                             \
+    X(void, glGetProgramiv, (GLuint, GLenum, GLint*))                                            \
+    X(void, glGetProgramInfoLog, (GLuint, GLsizei, GLsizei*, GLchar*))                           \
+    X(void, glUseProgram, (GLuint))                                                              \
+    X(void, glDeleteProgram, (GLuint))                                                           \
+    X(GLint, glGetUniformLocation, (GLuint, const GLchar*))                                      \
+    X(void, glUniform1f, (GLint, GLfloat))                                                       \
+    X(void, glUniform2f, (GLint, GLfloat, GLfloat))                                              \
+    X(void, glUniform4f, (GLint, GLfloat, GLfloat, GLfloat, GLfloat))                            \
+    X(void, glUniform1i, (GLint, GLint))                                                         \
+    X(void, glUniform4fv, (GLint, GLsizei, const GLfloat*))                                      \
+    X(void, glGenVertexArrays, (GLsizei, GLuint*))                                               \
+    X(void, glBindVertexArray, (GLuint))                                                         \
+    X(void, glDeleteVertexArrays, (GLsizei, const GLuint*))                                      \
+    X(void, glGenBuffers, (GLsizei, GLuint*))                                                    \
+    X(void, glBindBuffer, (GLenum, GLuint))                                                      \
+    X(void, glBufferData, (GLenum, GLsizeiptr, const void*, GLenum))                             \
+    X(void, glDeleteBuffers, (GLsizei, const GLuint*))                                           \
+    X(void, glEnableVertexAttribArray, (GLuint))                                                 \
+    X(void, glVertexAttribPointer, (GLuint, GLint, GLenum, GLboolean, GLsizei, const void*))     \
+    X(void, glActiveTexture, (GLenum))
+
+#define APP_GL_DECLARE(ret, name, args)       \
+    typedef ret(APIENTRY* name##_fn) args; \
+    inline name##_fn name = nullptr;
+APP_GL_FUNCTIONS(APP_GL_DECLARE)
+#undef APP_GL_DECLARE
+
+inline bool loadGlFunctions() {
+    bool ok = true;
+#define APP_GL_LOAD(ret, name, args)                                        \
+    name = reinterpret_cast<name##_fn>(wglGetProcAddress(#name));       \
+    ok = ok && name != nullptr;
+    APP_GL_FUNCTIONS(APP_GL_LOAD)
+#undef APP_GL_LOAD
+    return ok;
+}
+
+#endif
+
+
+====================================================================================================
+ФАЙЛ: cpp\android\main_android.cpp  —  запуск, дотики, текст
+====================================================================================================
+
+// Android entry point: NativeActivity, OpenGL ES 3.0, touch input and text via android.graphics.
+#include <EGL/egl.h>
+#include <android/asset_manager.h>
+#include <android/bitmap.h>
+#include <android/log.h>
+#include <android_native_app_glue.h>
+#include <jni.h>
+#include <time.h>
+
+#include <algorithm>
+#include <cmath>
+#include <ctime>
+#include <string>
+
+#include "../core/app.h"
+
+#define LOGE(...) __android_log_print(ANDROID_LOG_ERROR, "SleepCycle", __VA_ARGS__)
+
+namespace {
+
+constexpr const char* kFontAsset = "fonts/handwriting.ttf";
+
+// NewStringUTF expects Java's modified UTF-8; going through UTF-16 is safe for any text.
+jstring toJava(JNIEnv* env, const std::string& s) {
+    std::u16string out;
+    for (size_t i = 0; i < s.size();) {
+        const unsigned char c = s[i];
+        const int extra = c < 0x80 ? 0 : c < 0xE0 ? 1 : c < 0xF0 ? 2 : 3;
+        uint32_t code = extra == 0 ? c : c & (0x3F >> extra);
+        for (int k = 1; k <= extra && i + k < s.size(); ++k) code = (code << 6) | (s[i + k] & 0x3F);
+        i += extra + 1;
+        if (code >= 0x10000) {
+            code -= 0x10000;
+            out += static_cast<char16_t>(0xD800 + (code >> 10));
+            out += static_cast<char16_t>(0xDC00 + (code & 0x3FF));
+        } else {
+            out += static_cast<char16_t>(code);
+        }
+    }
+    return env->NewString(reinterpret_cast<const jchar*>(out.data()), static_cast<jsize>(out.size()));
+}
+
+// Draws text with android.graphics.Paint, the Android counterpart of GDI+ in the PC version.
+class AndroidPlatform : public Platform {
+public:
+    explicit AndroidPlatform(android_app* app) : app_(app) {
+        app_->activity->vm->AttachCurrentThread(&env_, nullptr);
+        env_->PushLocalFrame(32);
+
+        jclass paintClass = env_->FindClass("android/graphics/Paint");
+        jobject paint = env_->NewObject(paintClass, env_->GetMethodID(paintClass, "<init>", "(I)V"),
+                                        1 /* ANTI_ALIAS_FLAG */);
+        paint_ = env_->NewGlobalRef(paint);
+        setTextSize_ = env_->GetMethodID(paintClass, "setTextSize", "(F)V");
+        setFakeBold_ = env_->GetMethodID(paintClass, "setFakeBoldText", "(Z)V");
+        setColor_ = env_->GetMethodID(paintClass, "setColor", "(I)V");
+        measure_ = env_->GetMethodID(paintClass, "measureText", "(Ljava/lang/String;)F");
+        ascent_ = env_->GetMethodID(paintClass, "ascent", "()F");
+        descent_ = env_->GetMethodID(paintClass, "descent", "()F");
+        env_->CallVoidMethod(paint_, setColor_, static_cast<jint>(0xFFFFFFFF));
+
+        jclass bitmapClass = env_->FindClass("android/graphics/Bitmap");
+        bitmapClass_ = static_cast<jclass>(env_->NewGlobalRef(bitmapClass));
+        createBitmap_ = env_->GetStaticMethodID(
+            bitmapClass, "createBitmap", "(IILandroid/graphics/Bitmap$Config;)Landroid/graphics/Bitmap;");
+        recycle_ = env_->GetMethodID(bitmapClass, "recycle", "()V");
+        jclass configClass = env_->FindClass("android/graphics/Bitmap$Config");
+        jobject argb = env_->GetStaticObjectField(
+            configClass, env_->GetStaticFieldID(configClass, "ARGB_8888", "Landroid/graphics/Bitmap$Config;"));
+        argb_ = env_->NewGlobalRef(argb);
+
+        jclass canvasClass = env_->FindClass("android/graphics/Canvas");
+        canvasClass_ = static_cast<jclass>(env_->NewGlobalRef(canvasClass));
+        canvasInit_ = env_->GetMethodID(canvasClass, "<init>", "(Landroid/graphics/Bitmap;)V");
+        drawText_ = env_->GetMethodID(canvasClass, "drawText",
+                                      "(Ljava/lang/String;FFLandroid/graphics/Paint;)V");
+
+        loadFont(paintClass);
+        env_->PopLocalFrame(nullptr);
+    }
+
+    ~AndroidPlatform() override {
+        env_->DeleteGlobalRef(paint_);
+        env_->DeleteGlobalRef(bitmapClass_);
+        env_->DeleteGlobalRef(canvasClass_);
+        env_->DeleteGlobalRef(argb_);
+        app_->activity->vm->DetachCurrentThread();
+    }
+
+    float measureText(const std::string& utf8, float px, bool bold) override {
+        env_->PushLocalFrame(4);
+        prepare(px, bold);
+        const float width = env_->CallFloatMethod(paint_, measure_, toJava(env_, utf8));
+        env_->PopLocalFrame(nullptr);
+        return width;
+    }
+
+    TextImage rasterizeText(const std::string& utf8, float px, bool bold) override {
+        TextImage image;
+        env_->PushLocalFrame(8);
+        prepare(px, bold);
+        jstring text = toJava(env_, utf8);
+        image.advance = env_->CallFloatMethod(paint_, measure_, text);
+        const float ascent = env_->CallFloatMethod(paint_, ascent_);  // negative
+        const float descent = env_->CallFloatMethod(paint_, descent_);
+        // Generous padding: handwritten glyphs reach outside their advance width.
+        const float size = px * sizeScale_;
+        const int pad = static_cast<int>(std::ceil(size * 0.5f));
+        const int width = static_cast<int>(std::ceil(image.advance)) + pad * 2;
+        const int height = static_cast<int>(std::ceil(std::max(size * 2.2f, (descent - ascent) * 1.4f)));
+
+        jobject bitmap = env_->CallStaticObjectMethod(bitmapClass_, createBitmap_, width, height, argb_);
+        if (!failed() && bitmap) {
+            jobject canvas = env_->NewObject(canvasClass_, canvasInit_, bitmap);
+            const float baseline = height * 0.5f - (ascent + descent) * 0.5f;
+            env_->CallVoidMethod(canvas, drawText_, text, static_cast<jfloat>(pad), baseline, paint_);
+            AndroidBitmapInfo info{};
+            void* pixels = nullptr;
+            if (!failed() && AndroidBitmap_getInfo(env_, bitmap, &info) == 0 &&
+                AndroidBitmap_lockPixels(env_, bitmap, &pixels) == 0) {
+                image.width = width;
+                image.height = height;
+                image.alpha.resize(static_cast<size_t>(width) * height);
+                for (int y = 0; y < height; ++y) {
+                    const uint8_t* row = static_cast<const uint8_t*>(pixels) + y * info.stride;
+                    for (int x = 0; x < width; ++x) image.alpha[y * width + x] = row[x * 4 + 3];
+                }
+                AndroidBitmap_unlockPixels(env_, bitmap);
+            }
+            env_->CallVoidMethod(bitmap, recycle_);
+        }
+        env_->PopLocalFrame(nullptr);
+        return image;
+    }
+
+    int64_t unixTime() override { return static_cast<int64_t>(std::time(nullptr)); }
+
+private:
+    bool failed() {
+        if (!env_->ExceptionCheck()) return false;
+        env_->ExceptionDescribe();
+        env_->ExceptionClear();
+        return true;
+    }
+
+    void prepare(float px, bool bold) {
+        env_->CallVoidMethod(paint_, setTextSize_, px * sizeScale_);
+        env_->CallVoidMethod(paint_, setFakeBold_, static_cast<jboolean>(bold));
+    }
+
+    // Uses assets/fonts/handwriting.ttf when it was packaged, otherwise the system font.
+    void loadFont(jclass paintClass) {
+        AAsset* asset = AAssetManager_open(app_->activity->assetManager, kFontAsset, AASSET_MODE_UNKNOWN);
+        if (!asset) {
+            LOGE("%s is not in the APK, using the system font", kFontAsset);
+            return;
+        }
+        AAsset_close(asset);
+        jclass activityClass = env_->GetObjectClass(app_->activity->clazz);
+        jobject assets = env_->CallObjectMethod(
+            app_->activity->clazz,
+            env_->GetMethodID(activityClass, "getAssets", "()Landroid/content/res/AssetManager;"));
+        jclass typefaceClass = env_->FindClass("android/graphics/Typeface");
+        jobject typeface = env_->CallStaticObjectMethod(
+            typefaceClass,
+            env_->GetStaticMethodID(
+                typefaceClass, "createFromAsset",
+                "(Landroid/content/res/AssetManager;Ljava/lang/String;)Landroid/graphics/Typeface;"),
+            assets, env_->NewStringUTF(kFontAsset));
+        if (failed() || !typeface) return;
+        env_->CallObjectMethod(
+            paint_,
+            env_->GetMethodID(paintClass, "setTypeface",
+                              "(Landroid/graphics/Typeface;)Landroid/graphics/Typeface;"),
+            typeface);
+        if (!failed()) sizeScale_ = kBundledFontScale;
+    }
+
+    android_app* app_;
+    float sizeScale_ = 1;
+    JNIEnv* env_ = nullptr;
+    jobject paint_ = nullptr, argb_ = nullptr;
+    jclass bitmapClass_ = nullptr, canvasClass_ = nullptr;
+    jmethodID setTextSize_{}, setFakeBold_{}, setColor_{}, measure_{}, ascent_{}, descent_{};
+    jmethodID createBitmap_{}, recycle_{}, canvasInit_{}, drawText_{};
+};
+
+struct Engine {
+    android_app* android = nullptr;
+    App* app = nullptr;
+    EGLDisplay display = EGL_NO_DISPLAY;
+    EGLSurface surface = EGL_NO_SURFACE;
+    EGLContext context = EGL_NO_CONTEXT;
+    bool resumed = false;
+};
+
+void closeDisplay(Engine& e) {
+    if (e.display == EGL_NO_DISPLAY) return;
+    // Destroying the context frees every GL object, so the app only forgets its handles.
+    e.app->contextLost();
+    eglMakeCurrent(e.display, EGL_NO_SURFACE, EGL_NO_SURFACE, EGL_NO_CONTEXT);
+    if (e.context != EGL_NO_CONTEXT) eglDestroyContext(e.display, e.context);
+    if (e.surface != EGL_NO_SURFACE) eglDestroySurface(e.display, e.surface);
+    eglTerminate(e.display);
+    e.display = EGL_NO_DISPLAY;
+    e.surface = EGL_NO_SURFACE;
+    e.context = EGL_NO_CONTEXT;
+}
+
+bool openDisplay(Engine& e) {
+    e.display = eglGetDisplay(EGL_DEFAULT_DISPLAY);
+    if (e.display == EGL_NO_DISPLAY || !eglInitialize(e.display, nullptr, nullptr)) return false;
+    const EGLint wanted[] = {EGL_RENDERABLE_TYPE, EGL_OPENGL_ES3_BIT, EGL_SURFACE_TYPE, EGL_WINDOW_BIT,
+                             EGL_RED_SIZE,        8,                  EGL_GREEN_SIZE,   8,
+                             EGL_BLUE_SIZE,       8,                  EGL_NONE};
+    EGLConfig config;
+    EGLint count = 0;
+    if (!eglChooseConfig(e.display, wanted, &config, 1, &count) || count < 1) return false;
+    EGLint format = 0;
+    eglGetConfigAttrib(e.display, config, EGL_NATIVE_VISUAL_ID, &format);
+    ANativeWindow_setBuffersGeometry(e.android->window, 0, 0, format);
+    e.surface = eglCreateWindowSurface(e.display, config, e.android->window, nullptr);
+    const EGLint version[] = {EGL_CONTEXT_CLIENT_VERSION, 3, EGL_NONE};
+    e.context = eglCreateContext(e.display, config, EGL_NO_CONTEXT, version);
+    if (e.surface == EGL_NO_SURFACE || e.context == EGL_NO_CONTEXT ||
+        !eglMakeCurrent(e.display, e.surface, e.surface, e.context)) {
+        return false;
+    }
+    eglSwapInterval(e.display, 1);
+    if (!e.app->initGraphics()) {
+        LOGE("graphics: %s", e.app->error().c_str());
+        return false;
+    }
+    return true;
+}
+
+void onCommand(android_app* android, int32_t command) {
+    Engine& e = *static_cast<Engine*>(android->userData);
+    switch (command) {
+        case APP_CMD_INIT_WINDOW:
+            if (android->window && !openDisplay(e)) {
+                LOGE("could not start OpenGL ES 3.0");
+                closeDisplay(e);
+                ANativeActivity_finish(android->activity);
+            }
+            break;
+        case APP_CMD_TERM_WINDOW: closeDisplay(e); break;
+        case APP_CMD_RESUME: e.resumed = true; break;
+        case APP_CMD_PAUSE:
+            e.resumed = false;
+            e.app->pointerCancel();
+            break;
+        default: break;
+    }
+}
+
+int32_t onInput(android_app* android, AInputEvent* event) {
+    Engine& e = *static_cast<Engine*>(android->userData);
+    if (AInputEvent_getType(event) == AINPUT_EVENT_TYPE_MOTION) {
+        const int32_t action = AMotionEvent_getAction(event) & AMOTION_EVENT_ACTION_MASK;
+        const float x = AMotionEvent_getX(event, 0), y = AMotionEvent_getY(event, 0);
+        switch (action) {
+            case AMOTION_EVENT_ACTION_DOWN: e.app->pointerDown(x, y); break;
+            case AMOTION_EVENT_ACTION_MOVE: e.app->pointerMove(x, y); break;
+            case AMOTION_EVENT_ACTION_UP: e.app->pointerUp(x, y); break;
+            case AMOTION_EVENT_ACTION_CANCEL: e.app->pointerCancel(); break;
+            default: break;
+        }
+        return 1;
+    }
+    // Digits from a connected keyboard, as in the PC version.
+    if (AInputEvent_getType(event) == AINPUT_EVENT_TYPE_KEY && e.app->editing() &&
+        AKeyEvent_getKeyCode(event) != AKEYCODE_BACK) {
+        const int32_t key = AKeyEvent_getKeyCode(event);
+        const bool digit = key >= AKEYCODE_0 && key <= AKEYCODE_9;
+        if (!digit && key != AKEYCODE_DEL && key != AKEYCODE_ENTER) return 0;
+        if (AKeyEvent_getAction(event) == AKEY_EVENT_ACTION_DOWN) {
+            if (digit) e.app->typeDigit(key - AKEYCODE_0);
+            else if (key == AKEYCODE_DEL) e.app->eraseDigit();
+            else e.app->closeEditor();
+        }
+        return 1;
+    }
+    if (AInputEvent_getType(event) == AINPUT_EVENT_TYPE_KEY && AKeyEvent_getKeyCode(event) == AKEYCODE_BACK) {
+        // On the home screen "back" is left to the system, which closes the app.
+        static bool handled = false;
+        if (AKeyEvent_getAction(event) == AKEY_EVENT_ACTION_DOWN) {
+            if (AKeyEvent_getRepeatCount(event) == 0) handled = e.app->back();
+        }
+        return handled ? 1 : 0;
+    }
+    return 0;
+}
+
+// Full screen without system bars. Activity callbacks run on the UI thread, where this is allowed.
+void (*glueFocusCallback)(ANativeActivity*, int) = nullptr;
+
+void onFocus(ANativeActivity* activity, int focused) {
+    if (focused) {
+        JNIEnv* env = activity->env;
+        env->PushLocalFrame(8);
+        jclass activityClass = env->GetObjectClass(activity->clazz);
+        jobject window = env->CallObjectMethod(
+            activity->clazz, env->GetMethodID(activityClass, "getWindow", "()Landroid/view/Window;"));
+        jclass windowClass = env->GetObjectClass(window);
+        jobject view = env->CallObjectMethod(
+            window, env->GetMethodID(windowClass, "getDecorView", "()Landroid/view/View;"));
+        jclass viewClass = env->GetObjectClass(view);
+        // IMMERSIVE_STICKY | FULLSCREEN | HIDE_NAVIGATION | the three LAYOUT_* flags
+        env->CallVoidMethod(view, env->GetMethodID(viewClass, "setSystemUiVisibility", "(I)V"),
+                            0x1000 | 0x4 | 0x2 | 0x400 | 0x200 | 0x100);
+        if (env->ExceptionCheck()) env->ExceptionClear();
+        env->PopLocalFrame(nullptr);
+    }
+    if (glueFocusCallback) glueFocusCallback(activity, focused);
+}
+
+double seconds() {
+    timespec now{};
+    clock_gettime(CLOCK_MONOTONIC, &now);
+    return now.tv_sec + now.tv_nsec * 1e-9;
+}
+
+}  // namespace
+
+void android_main(android_app* android) {
+    AndroidPlatform platform(android);
+    App app(platform);
+    Engine engine;
+    engine.android = android;
+    engine.app = &app;
+    android->userData = &engine;
+    android->onAppCmd = onCommand;
+    android->onInputEvent = onInput;
+    if (android->activity->callbacks->onWindowFocusChanged != onFocus) {
+        glueFocusCallback = android->activity->callbacks->onWindowFocusChanged;
+        android->activity->callbacks->onWindowFocusChanged = onFocus;
+    }
+
+    double last = seconds();
+    while (true) {
+        // Sleep until an event arrives whenever there is nothing to show.
+        for (;;) {
+            const bool drawing = engine.resumed && engine.surface != EGL_NO_SURFACE;
+            android_poll_source* source = nullptr;
+            const int result = ALooper_pollOnce(drawing ? 0 : -1, nullptr, nullptr,
+                                                reinterpret_cast<void**>(&source));
+            if (source) source->process(android, source);
+            if (android->destroyRequested) {
+                closeDisplay(engine);
+                return;
+            }
+            if (result == ALOOPER_POLL_TIMEOUT || result == ALOOPER_POLL_ERROR) break;
+        }
+        if (!engine.resumed || engine.surface == EGL_NO_SURFACE) continue;
+
+        EGLint width = 0, height = 0;
+        eglQuerySurface(engine.display, engine.surface, EGL_WIDTH, &width);
+        eglQuerySurface(engine.display, engine.surface, EGL_HEIGHT, &height);
+        app.resize(width, height);
+
+        const double now = seconds();
+        app.update(static_cast<float>(std::min(now - last, 0.05)));
+        last = now;
+        app.draw();
+        if (!eglSwapBuffers(engine.display, engine.surface)) {
+            // Lost surface or context: rebuild everything on the same window.
+            closeDisplay(engine);
+            if (android->window && !openDisplay(engine)) closeDisplay(engine);
+        }
+    }
+}
+
+
+====================================================================================================
+ФАЙЛ: android\AndroidManifest.xml  —  назва, значок і налаштування
+====================================================================================================
+
+<?xml version="1.0" encoding="utf-8"?>
+<manifest xmlns:android="http://schemas.android.com/apk/res/android"
+    package="ua.sleepcycle.calculator"
+    android:versionCode="2"
+    android:versionName="1.1">
+
+    <uses-sdk android:minSdkVersion="26" android:targetSdkVersion="35" />
+    <uses-feature android:glEsVersion="0x00030000" android:required="true" />
+
+    <application
+        android:label="@string/app_name"
+        android:icon="@mipmap/ic_launcher"
+        android:roundIcon="@mipmap/ic_launcher"
+        android:hasCode="false"
+        android:extractNativeLibs="true"
+        android:theme="@android:style/Theme.DeviceDefault.NoActionBar.Fullscreen">
+        <activity
+            android:name="android.app.NativeActivity"
+            android:exported="true"
+            android:screenOrientation="sensorLandscape"
+            android:configChanges="orientation|screenSize|screenLayout|smallestScreenSize|keyboard|keyboardHidden|uiMode|density">
+            <meta-data android:name="android.app.lib_name" android:value="sleepcycle" />
+            <intent-filter>
+                <action android:name="android.intent.action.MAIN" />
+                <category android:name="android.intent.category.LAUNCHER" />
+            </intent-filter>
+        </activity>
+    </application>
+</manifest>
+
+
+====================================================================================================
+ФАЙЛ: android\res\values\strings.xml  —  назва застосунку
+====================================================================================================
+
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="app_name">Калькулятор циклів сну</string>
+</resources>
+
+
+====================================================================================================
+ФАЙЛ: android\res\mipmap-anydpi-v26\ic_launcher.xml  —  значок
+====================================================================================================
+
+<?xml version="1.0" encoding="utf-8"?>
+<!-- The picture is drawn by run_preview.ps1 -Icon; everything sits in the background layer. -->
+<adaptive-icon xmlns:android="http://schemas.android.com/apk/res/android">
+    <background android:drawable="@drawable/icon_background" />
+    <foreground android:drawable="@android:color/transparent" />
+</adaptive-icon>
+
+
+====================================================================================================
+ФАЙЛ: cpp\pc\main_pc.cpp  —  вікно, мишка та клавіатура
+====================================================================================================
+
+// The Windows program: the original calculator, rebuilt on the shared C++ core with a handwritten font.
+// Mouse: the fog parts under the cursor and the stars follow it.
+// Keys while the time window is open: digits, Up/Down, Left/Right/Tab, Backspace, Enter. Esc goes back.
+#include <chrono>
+
+#include "../desktop/win_common.h"
+#include <dwmapi.h>
+
+#include "resource.h"
+
+namespace {
+
+constexpr int kClientWidth = 1280, kClientHeight = 760;
+constexpr wchar_t kTitle[] = L"Калькулятор циклів сну";
+
+struct Program {
+    App* app = nullptr;
+    HDC dc = nullptr;
+    bool running = true;
+    bool tracking = false;  // waiting for WM_MOUSELEAVE
+    std::chrono::steady_clock::time_point last = std::chrono::steady_clock::now();
+
+    void frame(HWND window) {
+        RECT client;
+        GetClientRect(window, &client);
+        if (!app || client.right <= 0 || client.bottom <= 0) return;
+        const auto now = std::chrono::steady_clock::now();
+        const float dt = std::chrono::duration<float>(now - last).count();
+        last = now;
+        app->resize(client.right, client.bottom);
+        app->update(min(dt, 0.05f));
+        app->draw();
+        SwapBuffers(dc);
+    }
+};
+
+Program g_program;
+
+void keyDown(App& app, WPARAM key) {
+    switch (key) {
+        case VK_ESCAPE: app.back(); break;  // on the home screen nothing happens
+        case VK_RETURN: app.closeEditor(); break;
+        case VK_UP: app.stepField(1); break;
+        case VK_DOWN: app.stepField(-1); break;
+        case VK_LEFT:
+        case VK_RIGHT:
+        case VK_TAB: app.switchField(); break;
+        case VK_BACK: app.eraseDigit(); break;
+        default: break;
+    }
+}
+
+LRESULT CALLBACK windowProc(HWND window, UINT message, WPARAM wparam, LPARAM lparam) {
+    App* app = g_program.app;
+    const float x = static_cast<float>(GET_X_LPARAM(lparam)), y = static_cast<float>(GET_Y_LPARAM(lparam));
+    switch (message) {
+        case WM_MOUSEMOVE:
+            if (!g_program.tracking) {
+                TRACKMOUSEEVENT track = {sizeof(track), TME_LEAVE, window, 0};
+                g_program.tracking = TrackMouseEvent(&track) != FALSE;
+            }
+            if (app) app->pointerMove(x, y);
+            return 0;
+        case WM_MOUSELEAVE:
+            g_program.tracking = false;
+            if (app) app->pointerLeave();
+            return 0;
+        case WM_LBUTTONDOWN:
+            SetCapture(window);
+            if (app) app->pointerDown(x, y);
+            return 0;
+        case WM_LBUTTONUP:
+            if (app) app->pointerUp(x, y);
+            ReleaseCapture();
+            return 0;
+        case WM_CAPTURECHANGED:
+            if (app) app->pointerCancel();
+            return 0;
+        case WM_MOUSEWHEEL:
+            if (app) app->wheel(GET_WHEEL_DELTA_WPARAM(wparam) / static_cast<float>(WHEEL_DELTA));
+            return 0;
+        case WM_KEYDOWN:
+            if (app) keyDown(*app, wparam);
+            return 0;
+        case WM_CHAR:
+            if (app && wparam >= L'0' && wparam <= L'9') app->typeDigit(static_cast<int>(wparam - L'0'));
+            return 0;
+        case WM_SETCURSOR:
+            if (LOWORD(lparam) == HTCLIENT) {
+                SetCursor(LoadCursorW(nullptr, app && app->overClickable() ? IDC_HAND : IDC_ARROW));
+                return TRUE;
+            }
+            break;
+        case WM_SIZE:
+            g_program.frame(window);  // keep drawing while the window is being resized
+            return 0;
+        case WM_ERASEBKGND: return 1;
+        case WM_CLOSE: g_program.running = false; return 0;
+        case WM_DESTROY: PostQuitMessage(0); return 0;
+    }
+    return DefWindowProcW(window, message, wparam, lparam);
+}
+
+// A file stored inside the .exe.
+const void* resource(int id, int& size) {
+    HRSRC found = FindResourceW(nullptr, MAKEINTRESOURCEW(id), RT_RCDATA);
+    if (!found) return nullptr;
+    size = static_cast<int>(SizeofResource(nullptr, found));
+    HGLOBAL loaded = LoadResource(nullptr, found);
+    return loaded ? LockResource(loaded) : nullptr;
+}
+
+void fail(const std::wstring& text) { MessageBoxW(nullptr, text.c_str(), kTitle, MB_OK | MB_ICONERROR); }
+
+int run(HINSTANCE instance) {
+    WNDCLASSW wc = {};
+    wc.style = CS_OWNDC;
+    wc.lpfnWndProc = windowProc;
+    wc.hInstance = instance;
+    wc.hIcon = LoadIconW(nullptr, IDI_APPLICATION);
+    wc.lpszClassName = L"SleepCycleNightSky";
+    RegisterClassW(&wc);
+
+    RECT r = {0, 0, kClientWidth, kClientHeight};
+    AdjustWindowRect(&r, WS_OVERLAPPEDWINDOW, FALSE);
+    const int width = r.right - r.left, height = r.bottom - r.top;
+    HWND window = CreateWindowExW(0, wc.lpszClassName, kTitle, WS_OVERLAPPEDWINDOW,
+                                  max(0, (GetSystemMetrics(SM_CXSCREEN) - width) / 2),
+                                  max(0, (GetSystemMetrics(SM_CYSCREEN) - height) / 2), width, height, nullptr,
+                                  nullptr, instance, nullptr);
+    if (!window) return 1;
+    const BOOL dark = TRUE;
+    DwmSetWindowAttribute(window, 20 /* DWMWA_USE_IMMERSIVE_DARK_MODE */, &dark, sizeof(dark));
+    g_program.dc = GetDC(window);
+
+    int result = 0;
+    {
+        win::WinPlatform platform;
+        int fontSize = 0;
+        const void* font = resource(IDR_FONT, fontSize);
+        App app(platform, InputMode::Mouse);
+        if (!font || !platform.loadFontFromMemory(font, fontSize)) {
+            fail(L"Не вдалося завантажити шрифт програми.");
+            result = 1;
+        } else if (!win::createContext(window, g_program.dc) || !app.initGraphics()) {
+            fail(L"Не вдалося запустити графіку. Потрібна підтримка OpenGL 3.3; оновіть драйвер відеокарти.");
+            result = 2;
+        } else {
+            typedef BOOL(WINAPI * SwapInterval)(int);
+            auto swapInterval = reinterpret_cast<SwapInterval>(wglGetProcAddress("wglSwapIntervalEXT"));
+            const bool synced = swapInterval && swapInterval(1);
+            g_program.app = &app;
+            ShowWindow(window, SW_SHOW);
+            while (g_program.running) {
+                MSG message;
+                while (PeekMessageW(&message, nullptr, 0, 0, PM_REMOVE)) {
+                    if (message.message == WM_QUIT) g_program.running = false;
+                    TranslateMessage(&message);
+                    DispatchMessageW(&message);
+                }
+                if (IsIconic(window)) {
+                    WaitMessage();
+                    continue;
+                }
+                g_program.frame(window);
+                if (!synced) Sleep(8);
+            }
+            g_program.app = nullptr;
+            app.destroyGraphics();
+        }
+    }
+    DestroyWindow(window);
+    return result;
+}
+
+}  // namespace
+
+int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int) {
+    SetProcessDPIAware();
+    Gdiplus::GdiplusStartupInput input;
+    ULONG_PTR token = 0;
+    if (Gdiplus::GdiplusStartup(&token, &input, nullptr) != Gdiplus::Ok) return 1;
+    const int result = run(instance);
+    Gdiplus::GdiplusShutdown(token);
+    return result;
+}
+
+
+====================================================================================================
+ФАЙЛ: cpp\pc\resource.h  —  номери вбудованих файлів
+====================================================================================================
+
+#pragma once
+
+#define IDR_FONT 101
+#define IDR_FONT_LICENCE 102
+
+
+====================================================================================================
+ФАЙЛ: cpp\pc\app.rc  —  шрифт і ліцензія всередині .exe
+====================================================================================================
+
+// Files built into the .exe. The font's licence travels with it, as the OFL asks.
+#include "resource.h"
+
+IDR_FONT         RCDATA "handwriting.ttf"
+IDR_FONT_LICENCE RCDATA "OFL.txt"
+
+
+====================================================================================================
+ФАЙЛ: cpp\desktop\win_common.h  —  спільні частини для Windows: текст і OpenGL
+====================================================================================================
+
+// Windows parts shared by the PC program and the phone preview: text through GDI+ and the OpenGL context.
+#pragma once
+
+#include <algorithm>
+#include <cmath>
+#include <cstdio>
+#include <ctime>
+#include <map>
+#include <string>
+#include <vector>
+
+#include <windows.h>
+#include <windowsx.h>
+using std::max;
+using std::min;
+#include <objidl.h>
+#include <gdiplus.h>
+
+#include "../core/app.h"
+
+namespace win {
+std::wstring widen(const std::string& s) {
+    const int n = MultiByteToWideChar(CP_UTF8, 0, s.data(), static_cast<int>(s.size()), nullptr, 0);
+    std::wstring w(n, L'\0');
+    MultiByteToWideChar(CP_UTF8, 0, s.data(), static_cast<int>(s.size()), w.data(), n);
+    return w;
+}
+
+class WinPlatform : public Platform {
+public:
+    // For the PC program: the font is stored inside the .exe, so it needs no extra files.
+    // The data must stay in memory for as long as the platform is used.
+    bool loadFontFromMemory(const void* data, int size) {
+        if (collection_.AddMemoryFont(data, size) != Gdiplus::Ok || collection_.GetFamilyCount() < 1) return false;
+        useFirstFamily();
+        return true;
+    }
+
+    // For the preview: the font file of the project, else a Windows script font.
+    void loadFont() {
+        const wchar_t* bundled = L"android\\assets\\fonts\\handwriting.ttf";
+        if (GetFileAttributesW(bundled) != INVALID_FILE_ATTRIBUTES &&
+            collection_.AddFontFile(bundled) == Gdiplus::Ok && collection_.GetFamilyCount() > 0) {
+            useFirstFamily();
+
+            std::printf("font: bundled handwriting.ttf\n");
+            return;
+        }
+        std::printf("font: Segoe Script (stand-in, handwriting.ttf not found)\n");
+    }
+
+    float measureText(const std::string& utf8, float px, bool bold) override {
+        const std::string key = std::to_string(px) + (bold ? "b|" : "r|") + utf8;
+        const auto known = widths_.find(key);
+        if (known != widths_.end()) return known->second;
+        Gdiplus::Bitmap bitmap(1, 1, PixelFormat32bppARGB);
+        Gdiplus::Graphics g(&bitmap);
+        g.SetTextRenderingHint(Gdiplus::TextRenderingHintAntiAlias);
+        const std::wstring text = widen(utf8);
+        Gdiplus::Font font(familyPtr(), px * sizeScale_, style(bold), Gdiplus::UnitPixel);
+        Gdiplus::StringFormat format(Gdiplus::StringFormat::GenericTypographic());
+        format.SetFormatFlags(format.GetFormatFlags() | Gdiplus::StringFormatFlagsMeasureTrailingSpaces);
+        Gdiplus::RectF bounds;
+        g.MeasureString(text.c_str(), -1, &font, Gdiplus::PointF(0, 0), &format, &bounds);
+        if (widths_.size() > 4000) widths_.clear();
+        widths_[key] = bounds.Width;
+        return bounds.Width;
+    }
+
+    TextImage rasterizeText(const std::string& utf8, float px, bool bold) override {
+        TextImage image;
+        image.advance = measureText(utf8, px, bold);
+        const float size = px * sizeScale_;
+        const int pad = static_cast<int>(std::ceil(size * 0.5f));
+        image.width = static_cast<int>(std::ceil(image.advance)) + pad * 2;
+        image.height = static_cast<int>(std::ceil(size * 2.2f));
+
+        Gdiplus::Bitmap bitmap(image.width, image.height, PixelFormat32bppARGB);
+        {
+            Gdiplus::Graphics g(&bitmap);
+            g.SetTextRenderingHint(Gdiplus::TextRenderingHintAntiAlias);
+            g.Clear(Gdiplus::Color(0, 255, 255, 255));
+            Gdiplus::Font font(familyPtr(), size, style(bold), Gdiplus::UnitPixel);
+            Gdiplus::StringFormat format(Gdiplus::StringFormat::GenericTypographic());
+            format.SetAlignment(Gdiplus::StringAlignmentCenter);
+            format.SetLineAlignment(Gdiplus::StringAlignmentCenter);
+            format.SetFormatFlags(Gdiplus::StringFormatFlagsNoWrap | Gdiplus::StringFormatFlagsNoClip);
+            Gdiplus::SolidBrush white(Gdiplus::Color(255, 255, 255, 255));
+            const std::wstring text = widen(utf8);
+            g.DrawString(text.c_str(), -1, &font,
+                         Gdiplus::RectF(0, 0, static_cast<float>(image.width), static_cast<float>(image.height)),
+                         &format, &white);
+        }
+        Gdiplus::BitmapData data;
+        Gdiplus::Rect all(0, 0, image.width, image.height);
+        bitmap.LockBits(&all, Gdiplus::ImageLockModeRead, PixelFormat32bppARGB, &data);
+        image.alpha.resize(static_cast<size_t>(image.width) * image.height);
+        for (int y = 0; y < image.height; ++y) {
+            const BYTE* row = static_cast<const BYTE*>(data.Scan0) + y * data.Stride;
+            for (int x = 0; x < image.width; ++x) image.alpha[y * image.width + x] = row[x * 4 + 3];
+        }
+        bitmap.UnlockBits(&data);
+        return image;
+    }
+
+    int64_t unixTime() override { return static_cast<int64_t>(std::time(nullptr)); }
+
+private:
+    void useFirstFamily() {
+        int found = 0;
+        collection_.GetFamilies(1, &family_, &found);
+        sizeScale_ = kBundledFontScale;
+    }
+    const Gdiplus::FontFamily* familyPtr() {
+        if (family_.IsAvailable()) return &family_;
+        return &fallback_;
+    }
+    static int style(bool bold) { return bold ? Gdiplus::FontStyleBold : Gdiplus::FontStyleRegular; }
+
+    std::map<std::string, float> widths_;
+    float sizeScale_ = 1;
+    Gdiplus::PrivateFontCollection collection_;
+    Gdiplus::FontFamily family_;
+    Gdiplus::FontFamily fallback_{L"Segoe Script"};
+};
+
+inline bool createContext(HWND window, HDC dc) {
+    PIXELFORMATDESCRIPTOR format = {sizeof(format), 1};
+    format.dwFlags = PFD_DRAW_TO_WINDOW | PFD_SUPPORT_OPENGL | PFD_DOUBLEBUFFER;
+    format.iPixelType = PFD_TYPE_RGBA;
+    format.cColorBits = 32;
+    if (!SetPixelFormat(dc, ChoosePixelFormat(dc, &format), &format)) return false;
+    HGLRC legacy = wglCreateContext(dc);
+    if (!legacy || !wglMakeCurrent(dc, legacy)) return false;
+    typedef HGLRC(WINAPI * CreateAttribs)(HDC, HGLRC, const int*);
+    auto create = reinterpret_cast<CreateAttribs>(wglGetProcAddress("wglCreateContextAttribsARB"));
+    if (!create) return false;
+#ifdef PREVIEW_GLES
+    // OpenGL 4.3 accepts the GLSL ES 3.00 shaders that the phone compiles.
+    const int attributes[] = {0x2091, 4, 0x2092, 3, 0x9126, 1, 0};
+#else
+    const int attributes[] = {0x2091, 3, 0x2092, 3, 0x9126, 1, 0};  // OpenGL 3.3 core
+#endif
+    HGLRC modern = create(dc, nullptr, attributes);
+    if (!modern || !wglMakeCurrent(dc, modern)) return false;
+    wglDeleteContext(legacy);
+    return loadGlFunctions();
+}
+
+}  // namespace win
+
+
+====================================================================================================
+ФАЙЛ: cpp\desktop\main_win.cpp  —  переглядач телефонної версії на комп'ютері
+====================================================================================================
+
+// Windows preview of the Android app: the mouse plays the role of a finger, Esc is "Back".
+//   preview.exe                      interactive window
+//   preview.exe --shots <folder>     runs a scripted tour and saves PNG screenshots
+//   --size WxH                       window size (default 1280x720)
+#include <chrono>
+
+#include "win_common.h"
+
+using win::createContext;
+using win::WinPlatform;
+
+namespace {
+App* g_app = nullptr;
+bool g_running = true;
+
+LRESULT CALLBACK windowProc(HWND window, UINT message, WPARAM wparam, LPARAM lparam) {
+    const float x = static_cast<float>(GET_X_LPARAM(lparam)), y = static_cast<float>(GET_Y_LPARAM(lparam));
+    switch (message) {
+        case WM_LBUTTONDOWN:
+            SetCapture(window);
+            if (g_app) g_app->pointerDown(x, y);
+            return 0;
+        case WM_MOUSEMOVE:
+            if (g_app) g_app->pointerMove(x, y);
+            return 0;
+        case WM_LBUTTONUP:
+            if (g_app) g_app->pointerUp(x, y);
+            ReleaseCapture();
+            return 0;
+        case WM_KEYDOWN:
+            if (wparam == VK_ESCAPE && g_app && !g_app->back()) g_running = false;
+            return 0;
+        case WM_CHAR:
+            if (g_app && wparam >= L'0' && wparam <= L'9') g_app->typeDigit(static_cast<int>(wparam - L'0'));
+            if (g_app && wparam == VK_BACK) g_app->eraseDigit();
+            if (g_app && wparam == VK_RETURN) g_app->closeEditor();
+            return 0;
+        case WM_CLOSE:
+        case WM_DESTROY:
+            g_running = false;
+            return 0;
+    }
+    return DefWindowProcW(window, message, wparam, lparam);
+}
+
+void savePng(const std::wstring& path, int width, int height) {
+    std::vector<uint8_t> pixels(static_cast<size_t>(width) * height * 4);
+    glReadPixels(0, 0, width, height, GL_RGBA, GL_UNSIGNED_BYTE, pixels.data());
+    Gdiplus::Bitmap bitmap(width, height, PixelFormat32bppARGB);
+    for (int y = 0; y < height; ++y) {
+        for (int x = 0; x < width; ++x) {
+            const uint8_t* p = &pixels[(static_cast<size_t>(height - 1 - y) * width + x) * 4];
+            bitmap.SetPixel(x, y, Gdiplus::Color(255, p[0], p[1], p[2]));
+        }
+    }
+    const CLSID png = {0x557cf406, 0x1a04, 0x11d3, {0x9a, 0x73, 0x00, 0x00, 0xf8, 0x1e, 0xf3, 0x2e}};
+    if (bitmap.Save(path.c_str(), &png) != Gdiplus::Ok) std::printf("could not save a screenshot\n");
+}
+
+void runShots(App& app, HDC dc, const std::wstring& folder, int width, int height) {
+    const float scale = min(width / 1280.0f, height / 760.0f);
+    auto px = [&](float x) { return (width - 1280 * scale) * 0.5f + x * scale; };
+    auto py = [&](float y) { return (height - 760 * scale) * 0.5f + y * scale; };
+    auto wait = [&](float seconds) {
+        for (int i = 0; i < static_cast<int>(seconds * 60); ++i) app.update(1.0f / 60);
+    };
+    auto tap = [&](float x, float y) {
+        app.pointerDown(px(x), py(y));
+        wait(0.1f);
+        app.pointerUp(px(x), py(y));
+    };
+    auto shot = [&](const wchar_t* name) {
+        app.draw();
+        savePng(folder + L"\\" + name + L".png", width, height);
+        SwapBuffers(dc);
+    };
+
+    wait(3);
+    shot(L"01_home");
+    app.pointerDown(px(230), py(330));
+    wait(3);
+    shot(L"02_touch");
+    app.pointerCancel();
+    wait(3);
+    tap(615, 220);
+    wait(0.45f);
+    shot(L"03_transition");
+    wait(2);
+    shot(L"04_sleep");
+    // The hour box position depends on the font, so probe along the title until it opens.
+    for (float x = 640; x < 1100 && !app.editing(); x += 8) tap(x, 112);
+    wait(0.5f);
+    shot(L"05_editor");
+    for (int digit : {2, 3, 4, 5}) {
+        app.typeDigit(digit);
+        wait(0.2f);
+    }    wait(0.5f);
+    shot(L"06_typed_2345");
+    app.closeEditor();
+    wait(0.5f);
+    tap(112, 62);
+    wait(2);
+    tap(640, 425);
+    wait(2);
+    shot(L"07_wake");
+    tap(112, 62);
+    wait(2);
+    tap(578, 608);
+    wait(2);
+    shot(L"08_info");
+    app.pointerDown(px(640), py(600));
+    for (int i = 0; i < 120; ++i) {
+        app.pointerMove(px(640), py(600 - i * 14.0f));
+        app.update(1.0f / 60);
+    }
+    app.pointerUp(px(640), py(-1100));
+    wait(2);
+    shot(L"09_info_scrolled");
+}
+
+// Hover behaviour of the PC version. Run here because a real window would report the mouse as gone.
+void runMouseShots(App& app, HDC dc, const std::wstring& folder, int width, int height) {
+    auto wait = [&](float seconds) {
+        for (int i = 0; i < static_cast<int>(seconds * 60); ++i) app.update(1.0f / 60);
+    };
+    auto shot = [&](const wchar_t* name) {
+        app.draw();
+        savePng(folder + L"\\" + name + L".png", width, height);
+        SwapBuffers(dc);
+    };
+    wait(3);
+    shot(L"m1_no_cursor");
+    app.pointerMove(150, 330);
+    wait(3);
+    shot(L"m2_cursor_in_fog");
+    app.pointerLeave();
+    wait(5);
+    shot(L"m3_after_leave");
+    app.pointerMove(480, 190);
+    wait(1);
+    shot(L"m4_over_cloud");
+    std::printf("hand cursor over cloud: %d\n", app.overClickable() ? 1 : 0);
+    app.pointerMove(760, 45);
+    wait(3);
+    shot(L"m5_fog_opening");
+}
+
+// The launcher icon, drawn with the same shaders as the app. 432 px is the 108 dp adaptive icon
+// canvas; launchers crop it, so everything important stays within 132 px of the centre.
+void drawIcon(Renderer& renderer) {
+    renderer.beginFrame(432, 432);
+    renderer.drawSky(7.0f, -1000, -1000, 0, 1);
+    CloudShape cloud{216, 248, 122, 74};
+    cloud.seed = 7.2f;
+    renderer.drawCloud(cloud, 0, 1);
+    renderer.setOccluders({cloud});
+    const std::vector<Star> stars = {
+        // constellation above the cloud
+        {118, 170, 7.0f, 1}, {156, 118, 8.5f, 1}, {211, 146, 7.0f, 1}, {262, 104, 10.0f, 1}, {312, 154, 7.5f, 1},
+        // single stars
+        {208, 94, 3.5f, 0.9f}, {318, 208, 3.5f, 0.9f}, {106, 222, 3.0f, 0.8f},
+        {154, 336, 6.0f, 1}, {282, 330, 5.0f, 1}, {228, 350, 2.8f, 0.8f}};
+    std::vector<Segment> lines;
+    for (int i = 0; i < 4; ++i) lines.push_back({stars[i].x, stars[i].y, stars[i + 1].x, stars[i + 1].y});
+    renderer.drawLines(lines, 3.0f);
+    renderer.drawStars(stars);
+}
+
+}  // namespace
+
+int wmain(int argc, wchar_t** argv) {
+    int width = 1280, height = 720;
+    std::wstring shots, icon, mouseShots;
+    for (int i = 1; i + 1 < argc; ++i) {
+        if (std::wstring(argv[i]) == L"--shots") shots = argv[i + 1];
+        if (std::wstring(argv[i]) == L"--size") swscanf_s(argv[i + 1], L"%dx%d", &width, &height);
+        if (std::wstring(argv[i]) == L"--icon") icon = argv[i + 1];
+        if (std::wstring(argv[i]) == L"--mouse") mouseShots = argv[i + 1];
+    }
+    if (!icon.empty()) width = height = 432;
+    SetProcessDPIAware();
+    Gdiplus::GdiplusStartupInput input;
+    ULONG_PTR token = 0;
+    Gdiplus::GdiplusStartup(&token, &input, nullptr);
+    int result = 0;
+    {
+        WNDCLASSW wc = {};
+        wc.style = CS_OWNDC;
+        wc.lpfnWndProc = windowProc;
+        wc.hInstance = GetModuleHandleW(nullptr);
+        wc.hCursor = LoadCursorW(nullptr, IDC_ARROW);
+        wc.lpszClassName = L"SleepCyclePreview";
+        RegisterClassW(&wc);
+        const DWORD windowStyle = WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU;
+        RECT r = {0, 0, width, height};
+        AdjustWindowRect(&r, windowStyle, FALSE);
+        HWND window = CreateWindowExW(0, wc.lpszClassName, L"SleepCycle preview", windowStyle, 20, 20,
+                                      r.right - r.left, r.bottom - r.top, nullptr, nullptr, wc.hInstance, nullptr);
+        HDC dc = GetDC(window);
+        ShowWindow(window, SW_SHOW);
+
+        WinPlatform platform;
+        platform.loadFont();
+        App app(platform, mouseShots.empty() ? InputMode::Touch : InputMode::Mouse);
+        if (!createContext(window, dc)) {
+            std::printf("could not create an OpenGL 3.3 context\n");
+            result = 1;
+        } else if (!icon.empty()) {
+            Renderer renderer;
+            if (renderer.init(&platform)) {
+                drawIcon(renderer);
+                savePng(icon, 432, 432);
+                renderer.destroy();
+            } else {
+                std::printf("shader error:\n%s\n", renderer.error().c_str());
+                result = 2;
+            }
+        } else if (!app.initGraphics()) {
+            std::printf("shader error:\n%s\n", app.error().c_str());
+            result = 2;
+        } else {
+            RECT client;
+            GetClientRect(window, &client);
+            app.resize(client.right, client.bottom);
+            if (!mouseShots.empty()) {
+                runMouseShots(app, dc, mouseShots, client.right, client.bottom);
+            } else if (!shots.empty()) {
+                runShots(app, dc, shots, client.right, client.bottom);
+                const GLenum error = glGetError();
+                std::printf("client %ldx%ld, glGetError=0x%x\n", client.right, client.bottom, error);
+                if (error != GL_NO_ERROR) result = 3;
+            } else {
+                g_app = &app;
+                auto last = std::chrono::steady_clock::now();
+                while (g_running) {
+                    MSG message;
+                    while (PeekMessageW(&message, nullptr, 0, 0, PM_REMOVE)) {
+                        TranslateMessage(&message);
+                        DispatchMessageW(&message);
+                    }
+                    const auto now = std::chrono::steady_clock::now();
+                    const float dt = std::chrono::duration<float>(now - last).count();
+                    last = now;
+                    app.update(min(dt, 0.05f));
+                    app.draw();
+                    SwapBuffers(dc);
+                    Sleep(8);
+                }
+                g_app = nullptr;
+            }
+            app.destroyGraphics();
+        }
+        DestroyWindow(window);
+    }
+    Gdiplus::GdiplusShutdown(token);
+    return result;
+}
+
+
+====================================================================================================
+ФАЙЛ: tests\test_logic.cpp  —  перевірки розрахунку
+====================================================================================================
+
+// Checks the calculation rules against values shown by the original PC program.
+#include <cstdio>
+#include <string>
+
+#include "../cpp/core/sleep_logic.h"
+
+using namespace sleep_logic;
+
+namespace {
+
+int failures = 0;
+int checks = 0;
+
+void expect(bool condition, const std::string& what) {
+    ++checks;
+    if (!condition) {
+        ++failures;
+        std::printf("FAIL: %s\n", what.c_str());
+    }
+}
+
+bool is(TimeOfDay t, int hour, int minute) { return t.hour == hour && t.minute == minute; }
+
+int64_t utc(int year, int month, int day, int hour, int minute) {
+    return daysFromCivil(year, month, day) * 86400 + hour * 3600 + minute * 60;
+}
+
+}  // namespace
+
+int main() {
+    // Screenshot of the original: go to bed at 20:20.
+    const int sleepExpected[7][2] = {{22, 5}, {23, 35}, {1, 5}, {2, 35}, {4, 5}, {5, 35}, {7, 5}};
+    const auto sleep = calculate({20, 20}, true);
+    expect(sleep.size() == 7, "seven results");
+    for (int i = 0; i < 7; ++i) {
+        expect(is(sleep[i].time, sleepExpected[i][0], sleepExpected[i][1]), "bed 20:20, row " + std::to_string(i));
+        expect(sleep[i].optimal == (i == 4 || i == 5), "gold clouds are 5 and 6 cycles");
+    }
+
+    // Screenshot of the original: wake up at 07:30.
+    const int wakeExpected[7][2] = {{5, 45}, {4, 15}, {2, 45}, {1, 15}, {23, 45}, {22, 15}, {20, 45}};
+    const auto wake = calculate({7, 30}, false);
+    for (int i = 0; i < 7; ++i) {
+        expect(is(wake[i].time, wakeExpected[i][0], wakeExpected[i][1]), "wake 07:30, row " + std::to_string(i));
+    }
+
+    // Kyiv time, including both daylight saving switches.
+    expect(is(kyivTime(utc(2026, 11, 29, 18, 20)), 20, 20), "winter is UTC+2");
+    expect(is(kyivTime(utc(2026, 7, 1, 12, 0)), 15, 0), "summer is UTC+3");
+    expect(is(kyivTime(utc(2026, 3, 29, 0, 59)), 2, 59), "minute before spring switch");
+    expect(is(kyivTime(utc(2026, 3, 29, 1, 0)), 4, 0), "spring switch");
+    expect(is(kyivTime(utc(2026, 10, 25, 0, 59)), 3, 59), "minute before autumn switch");
+    expect(is(kyivTime(utc(2026, 10, 25, 1, 0)), 3, 0), "autumn switch");
+    expect(is(kyivTime(utc(2027, 3, 28, 1, 0)), 4, 0), "spring switch 2027");
+    expect(is(kyivTime(utc(2026, 12, 31, 23, 30)), 1, 30), "over midnight and new year");
+
+    // Typed entry.
+    TimeOfDay t{0, 0};
+    TimeEntry entry;
+    entry.select(1);
+    for (int d : {2, 3, 4, 5}) entry.typeDigit(t, d);
+    expect(is(t, 23, 45) && entry.field == 2, "typing 2345 gives 23:45");
+    entry.select(1);
+    entry.typeDigit(t, 2);
+    entry.typeDigit(t, 7);
+    expect(t.hour == 7 && entry.field == 1, "27 is not an hour, keeps 7");
+    entry.select(2);
+    entry.typeDigit(t, 7);
+    entry.typeDigit(t, 5);
+    expect(t.minute == 75 % 10, "75 is not a minute, keeps 5");
+
+    // Arrows wrap around.
+    t = {23, 59};
+    entry.step(t, 1, 1);
+    entry.step(t, 2, 1);
+    expect(is(t, 0, 0), "up wraps to zero");
+    entry.step(t, 1, -1);
+    entry.step(t, 2, -1);
+    expect(is(t, 23, 59), "down wraps to maximum");
+
+    std::printf("%d checks, %d failed\n", checks, failures);
+    return failures ? 1 : 0;
+}
+
+
+====================================================================================================
+ФАЙЛ: build_apk.ps1  —  збирає APK для телефона
+====================================================================================================
+
+# Builds SleepCycle.apk without Android Studio or Gradle.
+# Needs: a JDK (17 or newer) and, in the Android SDK, a platform, build-tools and the NDK.
+#   .\build_apk.ps1             build
+#   .\build_apk.ps1 -Install    build and install on a connected phone (USB debugging on)
+param(
+    [switch]$Install,
+    [string]$Sdk = $(if ($env:ANDROID_HOME) { $env:ANDROID_HOME } else { "$env:LOCALAPPDATA\Android\Sdk" }),
+    [string]$Jdk = $env:JAVA_HOME
+)
+$ErrorActionPreference = "Stop"
+Set-Location $PSScriptRoot
+
+function Get-Newest($folder, $what) {
+    $item = Get-ChildItem $folder -Directory -ErrorAction SilentlyContinue |
+        Sort-Object { [version](($_.Name -replace '^android-', '') -replace '[^0-9.].*$', '' -replace '^(\d+)$', '$1.0') } |
+        Select-Object -Last 1
+    if (-not $item) { throw "$what not found in $folder" }
+    $item.FullName
+}
+
+function Invoke-Tool($tool, [string[]]$arguments) {
+    & $tool @arguments
+    if ($LASTEXITCODE -ne 0) { throw "$(Split-Path $tool -Leaf) failed with code $LASTEXITCODE" }
+}
+
+if (-not $Jdk) {
+    $found = Get-ChildItem "$env:LOCALAPPDATA\Programs\Eclipse Adoptium", "$env:ProgramFiles\Eclipse Adoptium","$env:ProgramFiles\Microsoft", "$env:ProgramFiles\Java",
+        "$env:ProgramFiles\Android\Android Studio\jbr" -Recurse -Depth 3 -Filter keytool.exe -ErrorAction SilentlyContinue |
+        Select-Object -First 1
+    if ($found) { $Jdk = Split-Path (Split-Path $found.FullName) }
+}
+if (-not $Jdk -or -not (Test-Path "$Jdk\bin\keytool.exe")) { throw "JDK not found. Install JDK 17+ or set JAVA_HOME." }
+$env:JAVA_HOME = $Jdk
+$env:PATH = "$Jdk\bin;$env:PATH"
+
+$buildTools = Get-Newest "$Sdk\build-tools" "Android build-tools"
+$androidJar = Join-Path (Get-Newest "$Sdk\platforms" "Android platform") "android.jar"
+$ndk = Get-Newest "$Sdk\ndk" "Android NDK"
+$bin = "$ndk\toolchains\llvm\prebuilt\windows-x86_64\bin"
+$glue = "$ndk\sources\android\native_app_glue"
+
+# Android tools dislike non-English characters in paths, so build in a plain folder.
+$out = Join-Path $env:LOCALAPPDATA "SleepCycleBuild\apk"
+if (Test-Path $out) { Remove-Item -Recurse -Force $out }
+$stage = "$out\src"
+New-Item -ItemType Directory -Force "$stage", "$out\obj" | Out-Null
+Copy-Item -Recurse "cpp", "android" $stage
+
+$targets = @{
+    "arm64-v8a"   = "aarch64-linux-android26"
+    "armeabi-v7a" = "armv7a-linux-androideabi26"
+    "x86_64"      = "x86_64-linux-android26"
+}
+foreach ($abi in $targets.Keys) {
+    Write-Host "compiling $abi"
+    $target = "--target=$($targets[$abi])"
+    $obj = "$out\obj\$abi"
+    $lib = "$out\lib\$abi"
+    New-Item -ItemType Directory -Force $obj, $lib | Out-Null
+    Invoke-Tool "$bin\clang.exe" @($target, "-c", "-O2", "-fPIC", "$glue\android_native_app_glue.c", "-o", "$obj\glue.o")
+    Invoke-Tool "$bin\clang++.exe" @(
+        $target, "-std=c++17", "-O2", "-fPIC", "-shared", "-Wall", "-I$glue",
+        "$stage\cpp\android\main_android.cpp", "$stage\cpp\core\app.cpp", "$stage\cpp\core\renderer.cpp", "$obj\glue.o",
+        "-o", "$lib\libsleepcycle.so",
+        "-static-libstdc++", "-u", "ANativeActivity_onCreate",
+        "-Wl,-z,max-page-size=16384", "-Wl,--no-undefined",
+        "-landroid", "-llog", "-lEGL", "-lGLESv3", "-ljnigraphics")
+    Invoke-Tool "$bin\llvm-strip.exe" @("--strip-unneeded", "$lib\libsleepcycle.so")
+}
+
+Write-Host "packaging"
+Invoke-Tool "$buildTools\aapt2.exe" @("compile", "--dir", "$stage\android\res", "-o", "$out\res.zip")
+if (-not (Test-Path "$stage\android\assets\fonts\handwriting.ttf")) {
+    Write-Warning "android\assets\fonts\handwriting.ttf is missing: the app will use the system font."
+}
+Invoke-Tool "$buildTools\aapt2.exe" @(
+    "link", "-o", "$out\unaligned.apk", "-I", $androidJar, "--manifest", "$stage\android\AndroidManifest.xml", "$out\res.zip")
+
+Add-Type -AssemblyName System.IO.Compression, System.IO.Compression.FileSystem
+$zip = [IO.Compression.ZipFile]::Open("$out\unaligned.apk", "Update")
+try {
+    foreach ($abi in $targets.Keys) {
+        [void][IO.Compression.ZipFileExtensions]::CreateEntryFromFile($zip, "$out\lib\$abi\libsleepcycle.so", "lib/$abi/libsleepcycle.so")
+    }
+    # Assets are added here because aapt2 -A on Windows stores subfolders with "\", which Android cannot open.
+    $assetRoot = (Get-Item "$stage\android\assets").FullName
+    foreach ($file in Get-ChildItem $assetRoot -Recurse -File) {
+        $name = "assets/" + $file.FullName.Substring($assetRoot.Length + 1).Replace("\", "/")
+        [void][IO.Compression.ZipFileExtensions]::CreateEntryFromFile($zip, $file.FullName, $name)
+    }
+} finally { $zip.Dispose() }
+
+Invoke-Tool "$buildTools\zipalign.exe" @("-f", "4", "$out\unaligned.apk", "$out\aligned.apk")
+
+# A local test key. Publishing in a store needs your own release key.
+$key = Join-Path $env:LOCALAPPDATA "SleepCycleBuild\debug.keystore"
+if (-not (Test-Path $key)) {
+    Invoke-Tool "$Jdk\bin\keytool.exe" @("-genkeypair", "-keystore", $key, "-storepass", "android", "-keypass", "android",
+        "-alias", "androiddebugkey", "-keyalg", "RSA", "-keysize", "2048", "-validity", "10000", "-dname", "CN=Android Debug,O=Android,C=US")
+}
+Invoke-Tool "$buildTools\apksigner.bat" @("sign", "--ks", $key, "--ks-pass", "pass:android", "--key-pass", "pass:android",
+    "--out", "$out\SleepCycle.apk", "$out\aligned.apk")
+Invoke-Tool "$buildTools\apksigner.bat" @("verify", "$out\SleepCycle.apk")
+
+Copy-Item "$out\SleepCycle.apk" "$PSScriptRoot\SleepCycle.apk" -Force
+Write-Host "done: $PSScriptRoot\SleepCycle.apk"
+
+if ($Install) { Invoke-Tool "$Sdk\platform-tools\adb.exe" @("install", "-r", "$out\SleepCycle.apk") }
+
+
+====================================================================================================
+ФАЙЛ: build_pc.ps1  —  збирає програму для Windows
+====================================================================================================
+
+# Builds the Windows program as a single .exe (needs Visual Studio with C++).
+#   .\build_pc.ps1     result: ..\SleepCyclePC\SleepCycle.exe
+$ErrorActionPreference = "Stop"
+Set-Location $PSScriptRoot
+
+$vswhere = "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe"
+$vs = & $vswhere -latest -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath
+if (-not $vs) { throw "Visual Studio with the C++ tools was not found." }
+$vcvars = Join-Path $vs "VC\Auxiliary\Build\vcvars64.bat"
+
+$out = Join-Path $env:LOCALAPPDATA "SleepCycleBuild\pc"
+New-Item -ItemType Directory -Force $out | Out-Null
+
+# /MT puts the C++ runtime inside the .exe, so nothing has to be installed on another computer.
+$flags = "/nologo /std:c++17 /utf-8 /EHsc /O2 /MT /W3 /DNOMINMAX /DUNICODE /D_UNICODE"
+$resources = "rc /nologo /I android\assets\fonts /fo `"$out\app.res`" cpp\pc\app.rc"
+$program = "cl $flags cpp\pc\main_pc.cpp cpp\core\app.cpp cpp\core\renderer.cpp `"$out\app.res`" /Fo`"$out\\`" " +
+           "/Fe`"$out\SleepCycle.exe`" /link /SUBSYSTEM:WINDOWS user32.lib gdi32.lib gdiplus.lib opengl32.lib " +
+           "ole32.lib dwmapi.lib"
+$batch = Join-Path $out "build.cmd"
+Set-Content -Path $batch -Encoding Oem -Value "@echo off`r`ncall `"$vcvars`" >nul || exit /b 1`r`n$resources || exit /b 1`r`n$program || exit /b 1"
+cmd /c "`"$batch`""
+if ($LASTEXITCODE -ne 0) { throw "Compilation failed." }
+
+$target = Join-Path (Split-Path $PSScriptRoot) "SleepCyclePC"
+New-Item -ItemType Directory -Force $target | Out-Null
+Copy-Item "$out\SleepCycle.exe" "$target\SleepCycle.exe" -Force
+Write-Host "done: $target\SleepCycle.exe"
+
+
+====================================================================================================
+ФАЙЛ: run_preview.ps1  —  перевірки та переглядач
+====================================================================================================
+
+# Builds and checks the app on this computer (needs Visual Studio with C++).
+#   .\run_preview.ps1            run the tests, then open the preview window
+#   .\run_preview.ps1 -Shots     run the tests, then save screenshots to the "shots" folder
+#   -Size 1600x720               preview window size
+#   -Gles                        compile the shaders exactly as the phone does
+#   -Icon                        redraw the launcher icon
+param([switch]$Shots, [switch]$Gles, [switch]$Icon, [string]$Size = "1280x720")
+$ErrorActionPreference = "Stop"
+Set-Location $PSScriptRoot
+
+$vswhere = "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe"
+$vs = & $vswhere -latest -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath
+if (-not $vs) { throw "Visual Studio with the C++ tools was not found." }
+$vcvars = Join-Path $vs "VC\Auxiliary\Build\vcvars64.bat"
+
+$out = Join-Path $env:LOCALAPPDATA "SleepCycleBuild\preview"
+New-Item -ItemType Directory -Force $out | Out-Null
+
+$flags = "/nologo /std:c++17 /utf-8 /EHsc /O2 /W3 /DNOMINMAX /DUNICODE /D_UNICODE"
+if ($Gles) { $flags += " /DPREVIEW_GLES" }
+$tests = "cl $flags tests\test_logic.cpp /Fo`"$out\\`" /Fe`"$out\test_logic.exe`""
+$preview = "cl $flags cpp\desktop\main_win.cpp cpp\core\app.cpp cpp\core\renderer.cpp /Fo`"$out\\`" " +
+           "/Fe`"$out\preview.exe`" /link user32.lib gdi32.lib gdiplus.lib opengl32.lib ole32.lib"
+$batch = Join-Path $out "build.cmd"
+Set-Content -Path $batch -Encoding Oem -Value "@echo off`r`ncall `"$vcvars`" >nul || exit /b 1`r`n$tests || exit /b 1`r`n$preview || exit /b 1"
+cmd /c "`"$batch`""
+if ($LASTEXITCODE -ne 0) { throw "Compilation failed." }
+
+& "$out\test_logic.exe"
+if ($LASTEXITCODE -ne 0) { throw "Tests failed." }
+
+if ($Icon) {
+    $art = Join-Path $PSScriptRoot "android\res\drawable-nodpi"
+    New-Item -ItemType Directory -Force $art | Out-Null
+    & "$out\preview.exe" --icon (Join-Path $art "icon_background.png")
+} elseif ($Shots) {
+    New-Item -ItemType Directory -Force "shots" | Out-Null
+    & "$out\preview.exe" --size $Size --shots (Join-Path $PSScriptRoot "shots")
+} else {
+    & "$out\preview.exe" --size $Size
+}
+if ($LASTEXITCODE -ne 0) { throw "Preview failed with code $LASTEXITCODE." }
